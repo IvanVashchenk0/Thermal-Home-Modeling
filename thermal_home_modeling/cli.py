@@ -39,6 +39,9 @@ def main(argv: list[str] | None = None) -> int:
         return full_model_main(arguments[1:])
     parser = argparse.ArgumentParser(description="Thermal Home Modeling: single-run reliability before scale")
     parser.add_argument("mode", nargs="?", choices=("single", "small", "smoke", "export", "mvp-real", "mvp-batch", "catalog-import", "weather-fetch", "residential", "residential-batch", "residential-verify", "residential-recover", "full-model"), default="single")
+    parser.add_argument("--selection", type=Path)
+    parser.add_argument("--weather-root", type=Path)
+    parser.add_argument("--model-kind", choices=("v0","v37"), default="v0")
     parser.add_argument("--config", type=Path, help="Residential experiment JSON")
     parser.add_argument("--count", type=int, help="Number of unique configurations to sample")
     parser.add_argument("--sampling", choices=("full_factorial", "random", "balanced"))
@@ -107,6 +110,19 @@ def main(argv: list[str] | None = None) -> int:
             from thermal_home_modeling.experiments.residential_design import default_design, design_from_spec
             from thermal_home_modeling.experiments.campaign_jobs import submit_campaign, submit_resume, retry_job, job_status
             from thermal_home_modeling.utilities.files import write_json
+            if args.model_kind == 'v37' and not args.resume_batch:
+                from thermal_home_modeling.experiments.residential_native_design import native_cases,native_count
+                if args.dry_run:
+                    print(json.dumps({'available_configurations': native_count(), 'model_kind':'v37', 'city_count':6, 'attics_per_city':4}))
+                    return 0
+                if not args.selection or not args.weather_root:
+                    raise ValueError('v37 requires --selection CSV and --weather-root')
+                cases = native_cases(args.selection,args.weather_root)
+                outcome = run_residential_batch(cases,workers=args.workers,reuse=not args.fresh,
+                    settings=settings,installation=detect_energyplus(settings.energyplus_exe),
+                    experiment={'selection_sha256': __import__('thermal_home_modeling.utilities.files',fromlist=['file_digest']).file_digest(args.selection)})
+                print(json.dumps(outcome.summary,indent=2))
+                return 0 if not outcome.summary['failed'] else 1
             if args.job_status:
                 print(json.dumps(job_status(args.job_status), indent=2))
                 return 0

@@ -18,7 +18,7 @@ PARSER_CONFIG = {"variables": LOAD_VARIABLES, "units": "J", "frequency": "Run Pe
 
 def load_v0_configuration():
     return (json.loads((CATALOG_ROOT / "residential_mappings.json").read_text()),
-            json.loads((CATALOG_ROOT / "residential_v0_assumptions.json").read_text()))
+            {k:v for k,v in json.loads((CATALOG_ROOT / "residential_v0_assumptions.json").read_text()).items() if k != "v37"})
 
 
 def validate_input(case, catalog, mappings):
@@ -55,6 +55,17 @@ def validate_input(case, catalog, mappings):
 
 
 def generate_residential_model(case: ResidentialInput, catalog: dict, mappings: dict, assumptions: dict, version: str) -> dict:
+    if case.model_kind == 'v37':
+        from thermal_home_modeling.energyplus.residential_native import build_idf, _CONFIG
+        city = next(c for c in _CONFIG['CITIES'] if c.lower().replace(' ', '_') == case.city_id)
+        if case.wall_id not in [f'W{i}' for i in (*range(1,10),11,12,13)] or case.window_id not in _CONFIG['STUDY_WINDOWS']:
+            raise ConfigurationError('Invalid native wall/window')
+        if case.attic_r_ip not in _CONFIG['ATTICS'][city] or str(int(case.wwr_percent)) not in _CONFIG['WWRS'] or str(int(case.orientation_deg)) not in _CONFIG['ORIENTS']:
+            raise ConfigurationError('Invalid native study factor')
+        text, _, _ = build_idf(city=city,house=case.house_id,wall=case.wall_id,window=case.window_id,
+            orient=str(int(case.orientation_deg)),wwr=str(int(case.wwr_percent)),attic=str(int(case.attic_r_ip)))
+        from thermal_home_modeling.energyplus.residential_native import add_outputs
+        return add_outputs(text)
     weather = validate_input(case, catalog, mappings)
     g, o = assumptions["geometry"], assumptions["operation"]
     length, width, height = (g[key] for key in ("length_m", "width_m", "height_m"))

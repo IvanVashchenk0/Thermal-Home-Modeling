@@ -1,5 +1,6 @@
 {
   "data_status": "Provisional",
+  "engine_defaults": "Unspecified opaque material absorptance uses EnergyPlus defaults: thermal 0.9, solar/visible 0.7. Vinyl explicitly uses solar/visible 0.6. No external shading, frames or dividers; no scheduled thermostat setback.",
   "foundation": {
     "ground_temperature_c": 18,
     "representation": "Ground-contact concrete slab, not the catalog DC basement; no Kiva/soil dynamics or slab-edge code claim",
@@ -9,12 +10,12 @@
     "slab_thickness_m": 0.1
   },
   "geometry": {
+    "additional_one_story_sizes": "1M and 1L: length=sqrt(workbook area * 5/3), width=sqrt(workbook area / (5/3)); same 8 ft height. Provisional geometry, not finalized workbook footprints.",
     "flat_roof": true,
     "height_m": 2.4384,
     "length_m": 15.24,
     "width_m": 9.144,
-    "zone_count": 1,
-    "additional_one_story_sizes": "1M and 1L: length=sqrt(workbook area * 5/3), width=sqrt(workbook area / (5/3)); same 8 ft height. Provisional geometry, not finalized workbook footprints."
+    "zone_count": 1
   },
   "hvac": {
     "cooling_limit": "NoLimit",
@@ -35,6 +36,15 @@
     "cooling_setpoint_c": 26,
     "dehumidification": "None",
     "equipment_w_m2": 4,
+    "gain_fractions": {
+      "equipment_latent": 0,
+      "equipment_lost": 0,
+      "equipment_radiant": 0.3,
+      "lights_radiant": 0.4,
+      "lights_return_air": 0,
+      "lights_visible": 0.2,
+      "people_radiant": 0.3
+    },
     "heating_setpoint_c": 20,
     "humidification": "None",
     "infiltration_ach": 0.35,
@@ -42,17 +52,8 @@
     "mechanical_outdoor_air_m3_s": 0,
     "occupancy_day_fraction": 0.5,
     "occupancy_night_fraction": 1.0,
-    "people": 3,
-    "gain_fractions": {
-      "people_radiant": 0.3,
-      "lights_radiant": 0.4,
-      "lights_visible": 0.2,
-      "lights_return_air": 0,
-      "equipment_radiant": 0.3,
-      "equipment_latent": 0,
-      "equipment_lost": 0
-    },
-    "occupancy_periods": "00:00\u201307:00 and 18:00\u201324:00 night fraction; 07:00\u201318:00 day fraction; same every day; lights/equipment follow occupancy"
+    "occupancy_periods": "00:00\u201307:00 and 18:00\u201324:00 night fraction; 07:00\u201318:00 day fraction; same every day; lights/equipment follow occupancy",
+    "people": 3
   },
   "revision": "v0-1",
   "roof": {
@@ -76,12 +77,435 @@
     "timestep_per_hour": 6
   },
   "source": "Software V0 assumptions, not workbook decisions",
+  "v37": {
+    "ASPECT": 1.5625,
+    "ATTICS": {
+      "Boston": [
+        49,
+        60,
+        70,
+        80
+      ],
+      "Grand Forks": [
+        49,
+        60,
+        70,
+        80
+      ],
+      "Memphis": [
+        38,
+        49,
+        60,
+        80
+      ],
+      "Minneapolis": [
+        49,
+        60,
+        70,
+        80
+      ],
+      "Phoenix": [
+        38,
+        49,
+        60,
+        80
+      ],
+      "Washington DC": [
+        49,
+        60,
+        70,
+        80
+      ]
+    },
+    "CEIL_FT": 9.0,
+    "CITIES": {
+      "Boston": {
+        "ach50": 3,
+        "attic": 49,
+        "edgeFt": 0,
+        "elev": 3.7,
+        "epw": "USA_MA_Boston-Logan_Intl_AP_725090_TMYx_2011-2025.epw",
+        "fnd": "Basement - Kiva",
+        "fndR": 15,
+        "lat": 42.361,
+        "lon": -71.01,
+        "tz": -5
+      },
+      "Grand Forks": {
+        "ach50": 3,
+        "attic": 49,
+        "edgeFt": 0,
+        "elev": 257.0,
+        "epw": "USA_ND_Grand_Forks_Intl_AP_727570_TMYx_2011-2025.epw",
+        "fnd": "Basement - Kiva",
+        "fndR": 15,
+        "hrv": 0.65,
+        "lat": 47.943,
+        "lon": -97.184,
+        "tz": -6
+      },
+      "Memphis": {
+        "ach50": 3,
+        "attic": 38,
+        "edgeFt": 2,
+        "elev": 77.4,
+        "epw": "USA_TN_Memphis_Intl_AP_723340_TMYx_2011-2025.epw",
+        "fnd": "Slab - Kiva",
+        "fndR": 10,
+        "lat": 35.056,
+        "lon": -89.987,
+        "tz": -6
+      },
+      "Minneapolis": {
+        "ach50": 3,
+        "attic": 49,
+        "edgeFt": 0,
+        "elev": 255.0,
+        "epw": "USA_MN_Minneapolis-St_Paul_Intl_AP_726580_TMYx_2011-2025.epw",
+        "fnd": "Basement - Kiva",
+        "fndR": 15,
+        "hrv": 0.65,
+        "lat": 44.883,
+        "lon": -93.229,
+        "tz": -6
+      },
+      "Phoenix": {
+        "ach50": 5,
+        "attic": 38,
+        "edgeFt": 0,
+        "elev": 337.4,
+        "epw": "USA_AZ_Phoenix-Sky_Harbor_Intl_AP_722780_TMYx_2011-2025.epw",
+        "fnd": "Slab - Kiva",
+        "fndR": 0,
+        "lat": 33.428,
+        "lon": -112.004,
+        "tz": -7
+      },
+      "Washington DC": {
+        "ach50": 3,
+        "attic": 49,
+        "edgeFt": 0,
+        "elev": 20.0,
+        "epw": "USA_VA_Arlington-Reagan_Washington_Natl_AP_724050_TMYx_2011-2025.epw",
+        "fnd": "Basement - Kiva",
+        "fndR": 10,
+        "lat": 38.847,
+        "lon": -77.035,
+        "tz": -5
+      }
+    },
+    "C_CONCRETE_R": 0.877,
+    "FT": 0.3048,
+    "HOUSES": {
+      "1L": [
+        1,
+        2500,
+        4
+      ],
+      "1M": [
+        1,
+        2000,
+        3
+      ],
+      "1S": [
+        1,
+        1500,
+        3
+      ],
+      "2L": [
+        2,
+        3500,
+        4
+      ],
+      "2M": [
+        2,
+        2600,
+        4
+      ],
+      "2S": [
+        2,
+        2000,
+        3
+      ]
+    },
+    "IN": 0.0254,
+    "ORIENTS": [
+      "0",
+      "45",
+      "90",
+      "135"
+    ],
+    "RSI": 0.1761,
+    "STUDY_WINDOWS": [
+      "Dual 366",
+      "Dual 272",
+      "Dual 180",
+      "Triple 366",
+      "Triple 272",
+      "Triple 180",
+      "Dual 366 + dividers",
+      "Dual 272 + dividers",
+      "Dual 180 + dividers",
+      "Triple 366 + dividers",
+      "Triple 272 + dividers",
+      "Triple 180 + dividers"
+    ],
+    "WALLS": {
+      "W0": {
+        "core": [
+          0.0889,
+          0.06098,
+          120.8,
+          1571
+        ],
+        "d": "2x4 R-11 batt (1980s remodel)"
+      },
+      "W0F": {
+        "core": [
+          0.0889,
+          0.05825,
+          120.8,
+          1571
+        ],
+        "d": "2x4 R-11 batt + 1in XPS (1980s re-side)",
+        "foam": 0.0254
+      },
+      "W1": {
+        "core": [
+          0.0889,
+          0.05498,
+          120.8,
+          1571
+        ],
+        "d": "2x4 R-13 batt"
+      },
+      "W11": {
+        "core": [
+          0.1397,
+          0.0562,
+          153.8,
+          1562
+        ],
+        "d": "2x6 dense-pack cellulose"
+      },
+      "W12": {
+        "core": [
+          0.1429,
+          0.03528,
+          16,
+          1210
+        ],
+        "d": "SIP"
+      },
+      "W13": {
+        "d": "ICF",
+        "icf": true
+      },
+      "W2": {
+        "core": [
+          0.0889,
+          0.05168,
+          120.8,
+          1571
+        ],
+        "d": "2x4 R-13 batt + 1in XPS",
+        "foam": 0.0254
+      },
+      "W3": {
+        "core": [
+          0.0889,
+          0.05026,
+          120.8,
+          1571
+        ],
+        "d": "2x4 R-13 batt + 2in XPS",
+        "foam": 0.0508
+      },
+      "W4": {
+        "core": [
+          0.1397,
+          0.06038,
+          120.8,
+          1571
+        ],
+        "d": "2x6 R-19 batt"
+      },
+      "W5": {
+        "core": [
+          0.1397,
+          0.05775,
+          120.8,
+          1571
+        ],
+        "d": "2x6 R-19 batt + 1in XPS",
+        "foam": 0.0254
+      },
+      "W6": {
+        "core": [
+          0.1397,
+          0.05641,
+          120.8,
+          1571
+        ],
+        "d": "2x6 R-19 batt + 2in XPS",
+        "foam": 0.0508
+      },
+      "W7": {
+        "core": [
+          0.1397,
+          0.04316,
+          135.8,
+          1623
+        ],
+        "d": "2x6 closed-cell foam"
+      },
+      "W8": {
+        "core": [
+          0.1397,
+          0.0387,
+          135.8,
+          1623
+        ],
+        "d": "2x6 closed-cell + 1in XPS",
+        "foam": 0.0254
+      },
+      "W9": {
+        "core": [
+          0.1397,
+          0.0364,
+          135.8,
+          1623
+        ],
+        "d": "2x6 closed-cell + 2in XPS",
+        "foam": 0.0508
+      }
+    },
+    "WINDOWS": {
+      "1980s double clear, metal frame (U-0.76, SHGC 0.67)": [
+        0.76,
+        0.67,
+        2,
+        "Clear"
+      ],
+      "1980s double clear, non-metal frame (U-0.49, SHGC 0.56)": [
+        0.49,
+        0.56,
+        2,
+        "Clear"
+      ],
+      "Code max placeholder (U-0.40, SHGC 0.25)": [
+        0.4,
+        0.25,
+        2,
+        "LoE SPEC SEL"
+      ],
+      "Dual 180": [
+        0.3,
+        0.5,
+        2,
+        "LoE CLEAR Rev"
+      ],
+      "Dual 180 + dividers": [
+        0.3,
+        0.42,
+        2,
+        "LoE CLEAR Rev"
+      ],
+      "Dual 272": [
+        0.29,
+        0.35,
+        2,
+        "LoE CLEAR"
+      ],
+      "Dual 272 + dividers": [
+        0.29,
+        0.3,
+        2,
+        "LoE CLEAR"
+      ],
+      "Dual 366": [
+        0.28,
+        0.2,
+        2,
+        "LoE SPEC SEL"
+      ],
+      "Dual 366 + dividers": [
+        0.28,
+        0.17,
+        2,
+        "LoE SPEC SEL"
+      ],
+      "Triple 180": [
+        0.26,
+        0.5,
+        3,
+        "LoE CLEAR Rev"
+      ],
+      "Triple 180 + dividers": [
+        0.26,
+        0.42,
+        3,
+        "LoE CLEAR Rev"
+      ],
+      "Triple 272": [
+        0.24,
+        0.35,
+        3,
+        "LoE CLEAR"
+      ],
+      "Triple 272 + dividers": [
+        0.24,
+        0.3,
+        3,
+        "LoE CLEAR"
+      ],
+      "Triple 366": [
+        0.22,
+        0.2,
+        3,
+        "LoE SPEC SEL"
+      ],
+      "Triple 366 + dividers": [
+        0.22,
+        0.17,
+        3,
+        "LoE SPEC SEL"
+      ]
+    },
+    "WWRS": [
+      "5",
+      "19",
+      "32",
+      "46",
+      "60"
+    ],
+    "operation": {
+      "ach50_mult": 1.0,
+      "attic_ach": 1.5,
+      "cool_F": 75,
+      "gains_mult": 1.0,
+      "heat_F": 72,
+      "mech_vent": true,
+      "roof_abs": 0.75,
+      "siding_abs": 0.6,
+      "soil_k": 1.73,
+      "vent_mult": 1.0
+    },
+    "source_sha256": "33767db6999d5cc429ad90c56b1a30e027407521e548d895618b8d23009797b5",
+    "weather_sha256": {
+      "Boston": "237175bef6e56a807cad14e5db134018316868ef36b0553b0a6c8b600dfd4c9c",
+      "Grand Forks": "0cd9d9f41ec5100c3d28edb487fb7dbc67b6e79b3b5a4d77391288e3b009b378",
+      "Memphis": "4af99720852e9740aa1dafe80d79be5040952f245d85f423362e83b512cb966b",
+      "Minneapolis": "abc4b12654833ab5035c1bad51bbad8ffdf362f522abd969a7ab07a0d3140cf3",
+      "Phoenix": "cd7b4e0e140cb2bd41f9bdcfc4fdfcced889e584d4c2f33aa187c971bfd8d511",
+      "Washington DC": "e3f1881810c9b48f48c044142880f0bec3709191f823c43528a350ac5023e4dd"
+    }
+  },
   "windows": {
     "geometry": "One centered equivalent window per facade; identical opposing pairs, no frames, dividers, overhangs or product designation",
     "shgc": 0.4,
     "u_factor_w_m2k": 2.0,
     "visible_transmittance": 0.6,
     "wwr": 0.19
-  },
-  "engine_defaults": "Unspecified opaque material absorptance uses EnergyPlus defaults: thermal 0.9, solar/visible 0.7. Vinyl explicitly uses solar/visible 0.6. No external shading, frames or dividers; no scheduled thermostat setback."
+  }
 }

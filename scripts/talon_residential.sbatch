@@ -7,6 +7,7 @@
 #SBATCH --signal=B:USR1@600
 
 set -euo pipefail
+export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 
 # Supply --cpus-per-task, --mem, --time and (if needed) --partition at submission.
 cd "${SLURM_SUBMIT_DIR:?Submit from the project checkout}"

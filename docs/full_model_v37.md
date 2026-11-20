@@ -1,112 +1,78 @@
-# House IDF Builder v3.7 integration
+# Native v3.7 research models in the residential pipeline
 
-The `full-model` CLI loads the private, pinned v3.7 archive and uses the shared EnergyPlus runner, allocation detection, coordinator, annual SQLite reader, atomic checkpoints, and CSV/Parquet writer. The source archive and generated research artifacts stay in local private storage. Full-model campaigns use their own roots and cache. V0 retains its existing CLI and storage.
+Production uses `residential-batch --model-kind v37`. The existing residential batch coordinator, worker limits, EnergyPlus runner, JSON records, exports, recovery and verifier handle both model versions. V0 remains the default. Its input serialization and assumption snapshot retain the historical V0 values.
 
-## Local setup and artifacts
+The native generator emits EnergyPlus 26.2 IDFs directly. IDF is the retained native text format because the source's ordered fields can be reproduced exactly without a conversion process. Geometry, materials, Kiva, gains, schedules, infiltration, ventilation, heat recovery and ideal loads are retained. Only the simple-glazing study path is included. The source GUI, product-specific layer-by-layer tools, batch scripts and reporting functions are excluded from the native module.
 
-Run from this checkout. The defaults below refer to the archive audited on this workstation.
+Research definitions extend `catalogs/residential_v0_assumptions.json` under `v37`. This section contains the cities, six house configurations, materials/walls, study glazing, city attic eligibility, operation defaults, geometry constants and approved EPW hashes. The immutable workbook catalog remains the source of the previously approved research values. The main matrix uses all twelve study walls and windows in each city and enumerates 414,720 distinct research identities.
 
-```sh
-export THM_PYTHON="$PWD/.venv/bin/python"
-export THM_BUILDER_ARCHIVE="$HOME/Downloads/house_idf_builder_v3.7.zip"
-export ENERGYPLUS_EXE=/Applications/EnergyPlus-26-2-0/energyplus
-export THM_FULL_OUTPUT_ROOT="$PWD/data/full_model"
-export THM_PILOT_SELECTION="$THM_FULL_OUTPUT_ROOT/pilot"
+The original ZIP is reference evidence stored separately. Production requires the repository, an EnergyPlus 26.2 installation, approved EPWs and the saved selection. The duplicate full-model runner, archive-backed catalog, per-case transition and separate Slurm scripts have been removed. `full-model verify/recover` remains for historical campaign artifacts.
 
-"$THM_PYTHON" main.py full-model audit --output "$THM_FULL_OUTPUT_ROOT/audit"
-"$THM_PYTHON" main.py full-model design --dry-run --output "$THM_FULL_OUTPUT_ROOT/main_design.json"
-"$THM_PYTHON" main.py full-model design --output "$THM_FULL_OUTPUT_ROOT/main_design.json"
-"$THM_PYTHON" main.py full-model design --study remodel --output "$THM_FULL_OUTPUT_ROOT/remodel_design.json"
-```
+## Frozen pilot and private inputs
 
-The authoritative attic mapping is Cities K6:N11 in catalog revision `2b5c855486f4ff29307203d7fcb5205a391b070f5d85d135e60f45c152f3f3c6`. Phoenix and Memphis use R-38/49/60/80. The other cities use R-49/60/70/80. The workbook labels the levels decided and also retains an older confirmation reminder. The adapter accepts R-70 directly.
+Keep `selected_cases.csv` and its existing `pilot_spec.json` together. The 4,320-row pilot CSV is preserved byte-for-byte with SHA-256 `deb3a594ef8ed3820e4020c5b73771c3a606990f1633e533ce67b7efb9820950`. Original research case IDs remain in every result. Native execution signatures include configuration, generator, catalog, weather, engine and parser definitions. These signatures deliberately differ from the earlier adapter signatures.
 
-The expanded main study uses 6 cities × 6 houses × 12 walls × 12 windows × 5 WWRs × 4 orientations × 4 city-specific attics = **414,720 research configurations**. Its all-city walls/windows supersede the workbook's older pane and wall filters for this design. Remodel has **12,528 rows**, **12,384 simulation requests**, and **144 references to unchanged as-is simulations**. Combined result rows total **427,248**. Sensitivity inputs are audited independently from `sensitivity_batch.py` and remain outside these two designs.
+Copy the six approved TMYx EPWs once to a persistent weather directory. Copy the pilot and the existing 72-case benchmark selection as private input files. These generated selections and EPWs remain outside public Git. File names and hashes must match the native catalog. All cases retain raw outputs.
 
-`input_mapping.json` and `input_mapping.csv` include city, house, wall, window, attic, every baseline IDF object and field, the complete generator signature, foundation/window methods, and sensitivity definitions. `model_audit.md` documents geometry, materials, foundation, glazing, weather, operation, and research assumptions.
+## Workstation validation and measured performance
 
-Generate a selection once in a new directory. An existing directory is rejected to protect its manifest.
+Six representative cases cover every city and house configuration, including slabs, conditioned basements, two-story houses, R-70 insulation and heat recovery. Their physical objects match saved v3.7 reference models after normalization of optional trailing blank fields. All 24 annual energy comparisons have zero difference. The same EnergyPlus 26.2.0 executable and EPW bytes were used for both paths. Boston retains the reference psychrometric warning for physical review.
 
-```sh
-"$THM_PYTHON" main.py full-model sample --seed 42 --output "$THM_PILOT_SELECTION"
-"$THM_PYTHON" main.py full-model generate --selection "$THM_PILOT_SELECTION" --count 6 --output "$THM_FULL_OUTPUT_ROOT/generated-preview"
-"$THM_PYTHON" main.py full-model validate --workers 4 --output "$THM_FULL_OUTPUT_ROOT/new-validation"
-```
+| Measurement | Previous adapter | Native residential pipeline |
+|---|---:|---:|
+| Cases / workers | 6 / 4 | 6 / 4 |
+| End-to-end wall time, seconds | 23.945 | 4.810 |
+| EnergyPlus, summed worker-seconds | 17.685 | 14.546 |
+| Transition, summed worker-seconds | 60.008 | 0 |
+| Native model generation, summed worker-seconds | Included below | 0.00405 |
+| Generation including transition, summed worker-seconds | 60.127 | — |
+| SQLite parsing, summed worker-seconds | 0.02821 | 0.02353 |
+| Hashing, measured seconds | 0.06187 | 0.00220 SQL hashing, plus shared preparation |
+| Input file operations, summed worker-seconds | Included in generation | 0.01947 |
+| Shared native preparation wall time, seconds | — | 0.01456 |
+| Checkpoint wall time, seconds | Included in exports | 0.00274 |
+| Export time, seconds | 0.08190 | 0.06820 |
+| Final old-path verification, seconds | 0.10196 | Measured separately by verifier |
 
-The pilot contains 4,320 unique cases, 720 per city, and 120 per city–house. Within each city, every wall/window appears 60 times, each WWR 144 times, and each orientation/attic 180 times. Pair blocks provide wall-only and window-only contrasts. Cross-city envelope pairs span foundation types. Same-city foundation-only insulation controls are generated by `validate`.
+Nested old-path measurements overlap. Summed worker durations are not additive wall time. The native wall time is the original batch summary's application measurement, including preparation and exports. The old measurement wraps its full campaign call and includes final verification. Both are fresh local runs. Host load and simulator durations vary. These measurements identify conversion overhead locally, while the Talon job 316378 logs remain unavailable for job-specific attribution.
 
-Each selected row records full state, city/house/material/window parameters and fixed-input default expressions. `pilot_spec.json` pins the source and catalog hashes, seed, algorithm, count and CSV checksum. Resume reads the saved selection and validates each resolved row against the pinned source. Sampling uses Python's seeded `random.Random` and the saved algorithm version. The saved CSV is authoritative across Python installations.
+The native pipeline writes one result and indexed record per completion. Progress checkpoints update the manifest. CSV/Parquet snapshots are written at completion, orderly interruption or explicit recovery. Full models are generated within the bounded worker pool. Weather/executable hashes and the cache index are shared across preparation. Per-case timings are retained in result JSON and indexed records, with campaign stage totals in `batch_summary.json`.
 
-## Model conversion and thermal outputs
+## Manual Talon commands
 
-Each execution retains `model/original.idf`, the official transitioned IDF and logs, `model/final.idf`, and `model/resolved.json`. The official transition executable runs in an isolated working directory with references to its versioned IDDs. Both original/final hashes and converter/executable hashes are saved. Version 26.2.0 is required.
-
-The final IDF explicitly requests SQLite and RunPeriod sums for all four variables.
-
-| Export fields | EnergyPlus variable family |
-|---|---|
-| `supply_air_heating_j`, `supply_air_cooling_j` | Zone Ideal Loads Supply Air Total Heating/Cooling Energy |
-| `zone_heating_j`, `zone_cooling_j` | Zone Ideal Loads Zone Total Heating/Cooling Energy |
-
-Supply-air totals are the primary Dallas comparison. Each family has separately labeled `_kwh` fields derived by dividing joules by 3,600,000. Per-system contributions remain in the structured record. Conditioned basement and story systems contribute once. The unconditioned attic contributes no ideal-loads output. The parser requires one full annual weather environment and exact system keys and rejects missing outputs, invalid units, and duplicate annual records.
-
-`validate` generates independent original models through `build_idf`, runs the original 26.1 IDFs with 26.2, and compares them with the transitioned adapter models under identical weather. Its `matched_comparison.csv` reports annual joules, absolute/percentage differences and structural equality after trimming trailing optional blank fields. `foundation_controls.csv` varies foundation insulation within each city. The Phoenix insulation treatment adds R-10 with a 2 ft edge depth, since its baseline has zero insulation and zero depth. Both suites retain raw outputs. Historical Dallas numeric results were absent from the archive.
-
-## Talon benchmark and pilot submission
-
-Copy the private archive separately to Talon and set absolute Talon paths for `THM_PYTHON`, `THM_BUILDER_ARCHIVE`, `ENERGYPLUS_EXE`, `THM_FULL_OUTPUT_ROOT`, and `THM_PILOT_SELECTION`. Transfer or regenerate the pilot manifest and verify its SHA-256 against `pilot_spec.json`. The checked-in Slurm scripts use one node, one task and foreground execution. Effective workers are capped at 36, the requested worker limit, allocation, affinity/cgroup constraints and pending work. They print the observed limits. Numerical-library threads are limited to one per worker.
-
-The following initial benchmark requests are exploratory allocations. Final pilot memory/time values come from their measurements. Submit each benchmark after inspecting the preceding result. Add the verified partition and site module setup for your Talon account.
+Pull the reviewed refactor revision after it is published. Set absolute Talon paths using the existing environment variables and site-specific module setup.
 
 ```sh
-sbatch --export=ALL --cpus-per-task=1 --mem=8G --time=00:30:00 scripts/talon_full_benchmark.sbatch
-sbatch --export=ALL --cpus-per-task=4 --mem=16G --time=00:30:00 scripts/talon_full_benchmark.sbatch
-sbatch --export=ALL --cpus-per-task=16 --mem=32G --time=00:30:00 scripts/talon_full_benchmark.sbatch
-sbatch --export=ALL --cpus-per-task=36 --mem=64G --time=00:30:00 scripts/talon_full_benchmark.sbatch
+export THM_PYTHON=/absolute/path/to/venv/bin/python
+export ENERGYPLUS_EXE=/absolute/path/to/EnergyPlus-26-2-0/energyplus
+export THM_INPUT_ROOT=/persistent/path/native-v37/input
+export THM_OUTPUT_ROOT=/persistent/path/native-v37/output
+export THM_WEATHER_ROOT=/persistent/path/weather-tmyx
+export THM_PILOT_SELECTION=/persistent/path/pilot/selected_cases.csv
+export THM_BENCHMARK_SELECTION=/persistent/path/benchmark-selection/selected_cases.csv
+
+"$THM_PYTHON" main.py residential-batch --model-kind v37 --dry-run
+sha256sum "$THM_PILOT_SELECTION"
 ```
 
-Each job selects 72 cases spanning every city and house, with two envelope extremes. Its selection and campaign directories include the Slurm job ID. All runs use fresh execution. The script prints filesystem and scratch candidates for inspection. Model files and raw results remain on persistent storage.
-
-After a successful benchmark finishes, substitute its job ID.
+The dry run must report 414,720. Check the pilot checksum above. Run the small fresh benchmark through the original Slurm script. The memory/time below are initial benchmark allocations, which must be checked against your site's available limits.
 
 ```sh
-export THM_BENCHMARK_JOB=123456
-export THM_BENCHMARK_BATCH="$THM_FULL_OUTPUT_ROOT/benchmark-$THM_BENCHMARK_JOB"
-squeue -j "$THM_BENCHMARK_JOB"
-sacct -j "$THM_BENCHMARK_JOB" --format=JobID,State,Elapsed,AllocCPUS,MaxRSS,TotalCPU
-"$THM_PYTHON" main.py full-model verify --output "$THM_BENCHMARK_BATCH"
-"$THM_PYTHON" main.py full-model accounting --output "$THM_BENCHMARK_BATCH"
-"$THM_PYTHON" main.py full-model report --output "$THM_BENCHMARK_BATCH"
-"$THM_PYTHON" main.py full-model submission --output "$THM_BENCHMARK_BATCH"
+sbatch --export=ALL --nodes=1 --ntasks=1 --cpus-per-task=36 --mem=64G --time=00:30:00 scripts/talon_residential.sbatch --model-kind v37 --selection "$THM_BENCHMARK_SELECTION" --weather-root "$THM_WEATHER_ROOT" --fresh
+squeue -j JOB_ID
+sacct -j JOB_ID --format=JobID,State,Elapsed,AllocCPUS,MaxRSS,TotalCPU
 ```
 
-`submission` prints the concrete pilot command. It requires a successful fresh Talon benchmark, observed MaxRSS and elapsed time. It scales measured memory and wall time with a factor of two and reports an estimated persistent storage requirement with a factor of 1.5. Review the largest-case memory and per-case retained disk usage against quota before using that command. Pilot submission remains a manual action.
-
-Monitor, verify, repair derived exports, and resume the pilot with its existing selection.
+The existing script sets OMP, OpenBLAS and MKL threads to one and appends `--workers auto`. Effective workers follow the actual allocation, affinity, cgroup constraints and pending case count. Raw outputs remain persistent. Inspect `batch_summary.json` and per-case stage timings. Use measured memory, runtime and storage to choose pilot resources.
 
 ```sh
-squeue -j PILOT_JOB_ID
-sacct -j PILOT_JOB_ID --format=JobID,State,Elapsed,AllocCPUS,MaxRSS,TotalCPU
-"$THM_PYTHON" main.py full-model verify --output "$THM_FULL_OUTPUT_ROOT/pilot"
-"$THM_PYTHON" main.py full-model recover --output "$THM_FULL_OUTPUT_ROOT/pilot"
-sbatch --export=ALL --cpus-per-task=36 --mem=MEASURED_MEMORY --time=MEASURED_TIME scripts/talon_full_model.sbatch --selection "$THM_PILOT_SELECTION" --output "$THM_FULL_OUTPUT_ROOT/pilot"
+"$THM_PYTHON" main.py residential-verify --batch "$THM_OUTPUT_ROOT/batches/BENCHMARK_BATCH_ID"
+sbatch --export=ALL --nodes=1 --ntasks=1 --cpus-per-task=36 --mem=MEASURED_MEMORY --time=MEASURED_TIME scripts/talon_residential.sbatch --model-kind v37 --selection "$THM_PILOT_SELECTION" --weather-root "$THM_WEATHER_ROOT" --fresh
+"$THM_PYTHON" main.py residential-verify --batch "$THM_OUTPUT_ROOT/batches/PILOT_BATCH_ID"
+"$THM_PYTHON" main.py residential-recover --batch "$THM_OUTPUT_ROOT/batches/PILOT_BATCH_ID"
+sbatch --export=ALL --nodes=1 --ntasks=1 --cpus-per-task=36 --mem=MEASURED_MEMORY --time=MEASURED_TIME scripts/talon_residential.sbatch --resume-batch "$THM_OUTPUT_ROOT/batches/PILOT_BATCH_ID"
 ```
 
-Use the CPU/memory/time arguments emitted by `submission` for resume. Each resume creates a new attempt inside the same campaign, checks the saved selection and engine, and reuses verified successful results. `--fresh` requests new execution. Campaign locks permit one coordinator at a time. A signal stops scheduling and active workers preserve durable per-case results for recovery on resume.
+Resume uses saved cases and snapshots through the original pipeline. Successful cache candidates are checked against model/SQL hashes and annual outputs. Verification connects saved configuration, effective signature, generated model, weather, raw completion and SQL metrics to indexed records and CSV/Parquet. For native models it also reproduces the generated model from the resolved configuration using the installed native generator. Retain the matching repository revision when verifying historical native runs.
 
-## Retention, verification and research review
-
-The authoritative index is `records/<case_id>.json`. Each record links the complete research row, source/catalog, original/final IDFs, weather hash, executable/version, input/physical signatures, campaign attempt, Slurm job, timings, raw SQL/ERR/END and logs, and structured `result.json`. CSV and Parquet are atomically replaced views written by the coordinator. A crash between the two exports is repaired with `recover`. Verification compares both exports with indexed records and rechecks raw completion, artifact hashes, SQL metrics, duplicate/missing records and remodel aliases.
-
-The first pilot retains all detailed raw outputs. Keep the campaign's weather directory and artifact paths accessible for caching and verification. Copy complete trees for archival, hash-check the copy and run verification before considering any storage cleanup. Node-local scratch transport/deletion remains pending site availability and recovery testing.
-
-Reports include runtime distributions, throughput, summed runtime, concurrency and efficiency proxy, retained disk use, factor summaries, warnings and near-zero loads. Slurm elapsed, MaxRSS and CPU utilization are populated from measured `sacct` data. Computational validity and physical validation have independent fields. Footprint assumptions, basement floor-area conventions, provisional window properties and W13 layer details still require research review.
-
-
-## Verified workstation results
-
-The retained acceptance run is `data/full_model/validated`. Six integrated annual runs, six original-model reference runs, and six foundation controls completed on EnergyPlus 26.2.0-4bd7a1f26f. All 24 annual load comparisons have zero difference. Geometry, construction and schedule objects match after normalization of trailing optional blank fields. The integrated campaign verifies and resumes from cache.
-
-The Boston case retains a `PsyPsatFnTemp` temperature-out-of-range warning in its raw diagnostics. Inspect `warning_comparison.json` and both ERR files during physical review. No severe errors occurred in the accepted cases. Historical Dallas numerical results and Talon resource measurements remain unavailable locally.
-
-The generated pilot manifest SHA-256 is `deb3a594ef8ed3820e4020c5b73771c3a606990f1633e533ce67b7efb9820950`. Its seed is 42 and its algorithm is `paired-balanced-v1`. Generated manifests, source-derived mappings and raw outputs are ignored by Git under `data/full_model`. Keep them with the private archive when transferring the study.
+The native production selection loader currently supports the main study. Existing remodel and sensitivity designs and their completed data remain separate reference artifacts. Native execution for those studies requires a separate state-mapping extension before submission.

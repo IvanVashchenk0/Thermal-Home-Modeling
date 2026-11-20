@@ -11,10 +11,20 @@ class ResidentialInput:
     attic_r_ip: float = 49
     orientation_deg: float = 0
 
+    model_kind: str = 'v0'
+    window_id: str = 'Dual 366'
+    wwr_percent: float = 19
+    case_id: str = ''
+    resolved_parameters: str = ''
+
     def __post_init__(self):
         object.__setattr__(self, 'weather_file', Path(self.weather_file).resolve())
         object.__setattr__(self, 'attic_r_ip', float(self.attic_r_ip))
         object.__setattr__(self, 'orientation_deg', float(self.orientation_deg))
 
     def to_dict(self):
-        return {**asdict(self), "weather_file": str(self.weather_file.resolve())}
+        row = {**asdict(self), "weather_file": str(self.weather_file.resolve())}
+        if self.model_kind == 'v0':
+            for key in ('model_kind','window_id','wwr_percent','case_id','resolved_parameters'):
+                row.pop(key)
+        return row

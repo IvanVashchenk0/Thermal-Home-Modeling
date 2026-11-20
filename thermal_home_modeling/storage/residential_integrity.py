@@ -111,6 +111,24 @@ def verify_batch(batch: Path) -> dict:
             if (result["simulation_id"] != row["simulation_id"] or result["input_signature"] != row["input_signature"]
                     or not result["success"] or result["inputs"] != {key: row[key] for key in result["inputs"]}):
                 raise ValueError("result identity or inputs differ")
+            from thermal_home_modeling.experiments.residential import case_outputs
+            from thermal_home_modeling.utilities.files import fingerprint
+            run_manifest = json.loads((model.parent/'run_manifest.json').read_text())
+            if fingerprint(run_manifest['effective_inputs']) != result['input_signature']:
+                raise ValueError('effective input signature differs')
+            if file_digest(Path(result['inputs']['weather_file'])) != run_manifest['effective_inputs']['weather_sha256']:
+                raise ValueError('weather checksum differs')
+            if result['inputs'].get('model_kind') == 'v37':
+                from thermal_home_modeling.models.residential import ResidentialInput
+                from thermal_home_modeling.energyplus.residential_model import generate_residential_model
+                expected_model = generate_residential_model(ResidentialInput(**result['inputs']), {}, {}, {}, result['energyplus_version'])
+                if expected_model != model.read_text():
+                    raise ValueError('generated model differs from resolved configuration')
+            if case_outputs(raw,model) != result['outputs']:
+                raise ValueError('raw SQL metrics differ from result')
+            for field, output in result['outputs'].items():
+                if not math.isclose(float(row[field]),float(output['value']),rel_tol=1e-12,abs_tol=1e-12):
+                    raise ValueError('indexed metric differs from raw result')
             if file_digest(model) != result["model_sha256"] or file_digest(raw / "eplusout.sql") != result["sql_sha256"]:
                 raise ValueError("model or SQL checksum differs")
             if not (raw / "eplusout.end").is_file() or not (raw / "eplusout.err").is_file():
