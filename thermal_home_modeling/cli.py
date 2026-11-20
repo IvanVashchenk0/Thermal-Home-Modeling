@@ -32,8 +32,13 @@ def _worker_request(value: str) -> int | None:
 
 def main(argv: list[str] | None = None) -> int:
     """Run the selected minimal workflow; nonzero exit means something failed."""
+    import sys
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    if arguments and arguments[0] == "full-model":
+        from thermal_home_modeling.full_model.cli import main as full_model_main
+        return full_model_main(arguments[1:])
     parser = argparse.ArgumentParser(description="Thermal Home Modeling: single-run reliability before scale")
-    parser.add_argument("mode", nargs="?", choices=("single", "small", "smoke", "export", "mvp-real", "mvp-batch", "catalog-import", "weather-fetch", "residential", "residential-batch", "residential-verify", "residential-recover"), default="single")
+    parser.add_argument("mode", nargs="?", choices=("single", "small", "smoke", "export", "mvp-real", "mvp-batch", "catalog-import", "weather-fetch", "residential", "residential-batch", "residential-verify", "residential-recover", "full-model"), default="single")
     parser.add_argument("--config", type=Path, help="Residential experiment JSON")
     parser.add_argument("--count", type=int, help="Number of unique configurations to sample")
     parser.add_argument("--sampling", choices=("full_factorial", "random", "balanced"))

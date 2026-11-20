@@ -102,3 +102,6 @@ eplusout.*
 
 # Runtime logs
 *.log
+
+# Private full-model source-derived inputs, models, weather and retained research outputs
+/data/full_model/
