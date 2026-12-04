@@ -72,13 +72,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--compare-batch", type=Path, help="Previous batch_summary.json for an equivalent uncached sequential/parallel timing comparison")
     parser.add_argument("--checkpoint-interval", type=float, help="Seconds between residential manifest checkpoints")
     parser.add_argument("--progress-interval", type=float, help="Seconds between residential progress updates")
+    parser.add_argument("--cache-validation-workers", type=int, help="Concurrent residential cache validators")
     args = parser.parse_args(argv)
     args.rerun = args.rerun or args.fresh
     configure_logging()
     context = ExitStack()
     try:
         settings = Settings.from_env(args.root, checkpoint_interval=args.checkpoint_interval,
-                                     progress_interval=args.progress_interval)
+                                     progress_interval=args.progress_interval,
+                                     cache_validation_workers=args.cache_validation_workers)
         if args.mode in ("residential-verify", "residential-recover"):
             from thermal_home_modeling.storage.residential_integrity import verify_batch, recover_exports
             if args.batch is None:
@@ -111,13 +113,15 @@ def main(argv: list[str] | None = None) -> int:
             from thermal_home_modeling.utilities.files import write_json
             stop = context.enter_context(CampaignStop())
             if args.model_kind == 'v37' and not args.resume_batch:
-                from thermal_home_modeling.experiments.residential_native_design import native_cases,native_count
+                from thermal_home_modeling.experiments.residential_native_design import iter_native_cases, native_count
                 if args.dry_run:
                     report = dict(available_configurations=native_count(), model_kind="v37", city_count=6, attics_per_city=4)
                     if args.selection:
                         if not args.weather_root:
                             raise ValueError("--selection requires --weather-root")
-                        report["selected_configurations"] = len(native_cases(args.selection, args.weather_root, check=stop.check))
+                        report["selected_configurations"] = sum(
+                            1 for _ in iter_native_cases(args.selection, args.weather_root, check=stop.check)
+                        )
                     print(json.dumps(report))
                     return 0
                 if not args.selection or not args.weather_root:

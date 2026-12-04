@@ -109,6 +109,7 @@ class ResidentialProgress:
         ))
         payload = dict(self.data, elapsed_seconds=elapsed, initialization_duration_seconds=initialization,
                        execution_duration_seconds=execution, remaining_configurations=remaining,
+                       running_configurations=self.data["active_workers"],
                        recent_executions_per_minute=self.recent_rate,
                        overall_executions_per_minute=60 * new / elapsed if elapsed else 0,
                        execution_phase_executions_per_minute=60 * new / execution if execution else 0,

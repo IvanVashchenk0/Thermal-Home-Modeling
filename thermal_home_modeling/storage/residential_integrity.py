@@ -1,17 +1,23 @@
 """Verify residential batch indexes and rebuild their derived CSV/Parquet views."""
 
+from contextlib import ExitStack
+import csv
+from itertools import chain
 import json
 import math
 from pathlib import Path
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 from thermal_home_modeling.energyplus.runner import EnergyPlusRunner
-from thermal_home_modeling.errors import StorageError
+from thermal_home_modeling.errors import StorageError, ThermalModelingError
+from thermal_home_modeling.storage.residential_campaign import (
+    CHUNK_ROWS, MANIFEST_VERSION, check_artifacts, export_records,
+    frame_for_rows, iter_records, read_manifest,
+)
 from thermal_home_modeling.storage.result_store import export_dataframe
 from thermal_home_modeling.utilities.files import file_digest, write_json
-
-NUMERIC_COLUMNS = ("heating_load_j", "cooling_load_j", "runtime_seconds", "original_runtime_seconds")
 
 
 def _records(directory: Path) -> tuple[dict, list[dict]]:
@@ -41,14 +47,6 @@ def _records(directory: Path) -> tuple[dict, list[dict]]:
         return manifest, rows
     except (OSError, ValueError, KeyError, TypeError) as exc:
         raise StorageError(f"Invalid residential batch records: {exc}") from exc
-
-
-def _frame(rows: list[dict]) -> pd.DataFrame:
-    frame = pd.DataFrame(rows)
-    for field in NUMERIC_COLUMNS:
-        if field in frame:
-            frame[field] = frame[field].astype("Float64")
-    return frame
 
 
 def _equal(left, right) -> bool:
@@ -81,6 +79,9 @@ def _compare(label: str, actual: pd.DataFrame, expected: pd.DataFrame, errors: l
 def verify_batch(batch: Path) -> dict:
     """Check saved cases, indexes, exports, and successful raw artifacts."""
     directory = Path(batch).expanduser().resolve()
+    manifest = read_manifest(directory)
+    if manifest.get("schema_version") == MANIFEST_VERSION:
+        return _verify_current(directory, manifest)
     manifest, rows = _records(directory)
     errors = []
     if manifest.get("results") != rows:
@@ -89,7 +90,7 @@ def verify_batch(batch: Path) -> dict:
         errors.append(f"{len(rows)} indexed records for {len(manifest['cases'])} cases")
     if len(manifest["input_signatures"]) != len(manifest["cases"]) or len(set(manifest["input_signatures"])) != len(manifest["cases"]):
         errors.append("manifest input signatures are missing or duplicated")
-    expected = _frame(rows)
+    expected = frame_for_rows(rows)
     for label, path, reader in (("CSV", directory / "batch_results.csv", pd.read_csv),
                                 ("Parquet", directory / "batch_results.parquet", pd.read_parquet)):
         if not path.is_file():
@@ -103,51 +104,146 @@ def verify_batch(batch: Path) -> dict:
     if failed:
         errors.append(f"{len(failed)} simulations failed")
     for row in rows:
-        if not row["success"]:
-            continue
-        try:
-            model, raw, result_path = (Path(row[key]) for key in ("generated_input", "output_directory", "result_path"))
-            result = json.loads(result_path.read_text())
-            if (result["simulation_id"] != row["simulation_id"] or result["input_signature"] != row["input_signature"]
-                    or not result["success"] or result["inputs"] != {key: row[key] for key in result["inputs"]}):
-                raise ValueError("result identity or inputs differ")
-            from thermal_home_modeling.experiments.residential import case_outputs
-            from thermal_home_modeling.utilities.files import fingerprint
-            run_manifest = json.loads((model.parent/'run_manifest.json').read_text())
-            if fingerprint(run_manifest['effective_inputs']) != result['input_signature']:
-                raise ValueError('effective input signature differs')
-            if file_digest(Path(result['inputs']['weather_file'])) != run_manifest['effective_inputs']['weather_sha256']:
-                raise ValueError('weather checksum differs')
-            if result['inputs'].get('model_kind') == 'v37':
-                from thermal_home_modeling.models.residential import ResidentialInput
-                from thermal_home_modeling.energyplus.residential_model import generate_residential_model
-                expected_model = generate_residential_model(ResidentialInput(**result['inputs']), {}, {}, {}, result['energyplus_version'])
-                if expected_model != model.read_text():
-                    raise ValueError('generated model differs from resolved configuration')
-            if case_outputs(raw,model) != result['outputs']:
-                raise ValueError('raw SQL metrics differ from result')
-            for field, output in result['outputs'].items():
-                if not math.isclose(float(row[field]),float(output['value']),rel_tol=1e-12,abs_tol=1e-12):
-                    raise ValueError('indexed metric differs from raw result')
-            if file_digest(model) != result["model_sha256"] or file_digest(raw / "eplusout.sql") != result["sql_sha256"]:
-                raise ValueError("model or SQL checksum differs")
-            if not (raw / "eplusout.end").is_file() or not (raw / "eplusout.err").is_file():
-                raise ValueError("EnergyPlus completion files are missing")
-            if EnergyPlusRunner._check_completion(raw, result["return_code"])[0]:
-                raise ValueError("EnergyPlus completion check failed")
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            errors.append(f"{row['simulation_id']}: raw artifact traceability failed: {exc}")
+        _verify_raw(row, errors)
     return {"batch": str(directory), "expected_cases": len(manifest["cases"]), "indexed_records": len(rows),
+            "failed_simulations": failed, "complete": not errors, "errors": errors}
+
+
+def _verify_raw(row, errors):
+    if not row["success"]:
+        return
+    try:
+        model, raw, result_path = (Path(row[key]) for key in ("generated_input", "output_directory", "result_path"))
+        result = json.loads(result_path.read_text())
+        if (result["simulation_id"] != row["simulation_id"] or result["input_signature"] != row["input_signature"]
+                or not result["success"] or result["inputs"] != {key: row[key] for key in result["inputs"]}):
+            raise ValueError("result identity or inputs differ")
+        from thermal_home_modeling.experiments.residential import case_outputs
+        from thermal_home_modeling.utilities.files import fingerprint
+        run_manifest = json.loads((model.parent/'run_manifest.json').read_text())
+        if fingerprint(run_manifest['effective_inputs']) != result['input_signature']:
+            raise ValueError('effective input signature differs')
+        if file_digest(Path(result['inputs']['weather_file'])) != run_manifest['effective_inputs']['weather_sha256']:
+            raise ValueError('weather checksum differs')
+        if result['inputs'].get('model_kind') == 'v37':
+            from thermal_home_modeling.models.residential import ResidentialInput
+            from thermal_home_modeling.energyplus.residential_model import generate_residential_model
+            expected_model = generate_residential_model(ResidentialInput(**result['inputs']), {}, {}, {}, result['energyplus_version'])
+            if expected_model != model.read_text():
+                raise ValueError('generated model differs from resolved configuration')
+        if case_outputs(raw,model) != result['outputs']:
+            raise ValueError('raw SQL metrics differ from result')
+        for field, output in result['outputs'].items():
+            if not math.isclose(float(row[field]),float(output['value']),rel_tol=1e-12,abs_tol=1e-12):
+                raise ValueError('indexed metric differs from raw result')
+        if file_digest(model) != result["model_sha256"] or file_digest(raw / "eplusout.sql") != result["sql_sha256"]:
+            raise ValueError("model or SQL checksum differs")
+        if not (raw / "eplusout.end").is_file() or not (raw / "eplusout.err").is_file():
+            raise ValueError("EnergyPlus completion files are missing")
+        if EnergyPlusRunner._check_completion(raw, result["return_code"])[0]:
+            raise ValueError("EnergyPlus completion check failed")
+    except (OSError, ValueError, KeyError, TypeError, ThermalModelingError) as exc:
+        errors.append(f"{row['simulation_id']}: raw artifact traceability failed: {exc}")
+
+
+def _matches_export(row, actual, *, csv_text=False):
+    for column, actual_value in actual.items():
+        value = row.get(column)
+        if csv_text:
+            if value is None:
+                if actual_value != "":
+                    return False
+                continue
+            if isinstance(value, (float, int)) and not isinstance(value, bool):
+                try:
+                    actual_value = float(actual_value)
+                except (TypeError, ValueError):
+                    return False
+            elif isinstance(value, bool):
+                actual_value = {"True": True, "False": False}.get(actual_value)
+        if not _equal(value, actual_value):
+            return False
+    return not (row.keys() - actual.keys())
+
+
+def _verify_current(directory, manifest):
+    check_artifacts(directory, manifest)
+    errors = []
+    failed = []
+    count = 0
+    expected = manifest.get("plan_count", manifest["requested_cases"])
+    if "case_plan_sha256" not in manifest:
+        errors.append("Effective case preparation did not finish")
+    with ExitStack() as stack:
+        exports = {}
+        for name in ("CSV", "Parquet"):
+            path = directory / ("batch_results." + name.lower())
+            if not path.is_file():
+                errors.append(f"{name} export is missing")
+                continue
+            try:
+                if name == "CSV":
+                    exports[name] = csv.DictReader(stack.enter_context(path.open(newline="", encoding="utf-8")))
+                else:
+                    parquet = stack.enter_context(pq.ParquetFile(path))
+                    exports[name] = chain.from_iterable(
+                        batch.to_pylist() for batch in parquet.iter_batches(batch_size=CHUNK_ROWS)
+                    )
+            except (OSError, ValueError, TypeError) as exc:
+                errors.append(f"{name} export cannot be read: {exc}")
+        observed_columns = set()
+        export_columns = {}
+        export_errors = set()
+        for row in iter_records(directory, manifest, validate_submission=True):
+            count += 1
+            observed_columns.update(row)
+            for name, reader in exports.items():
+                if name in export_errors:
+                    continue
+                try:
+                    actual = next(reader, None)
+                    if actual is not None:
+                        export_columns[name] = set(actual)
+                    if actual is None or not _matches_export(row, actual, csv_text=name == "CSV"):
+                        errors.append(f"{name}: differs from ordered record {count} ({row['simulation_id']})")
+                        export_errors.add(name)
+                except (OSError, ValueError, TypeError, csv.Error) as exc:
+                    errors.append(f"{name} export cannot be read: {exc}")
+                    export_errors.add(name)
+            if not row["success"]:
+                failed.append(row["simulation_id"])
+            _verify_raw(row, errors)
+        for name, reader in exports.items():
+            if name in export_errors:
+                continue
+            try:
+                if next(reader, None) is not None:
+                    errors.append(f"{name}: contains extra rows")
+                if count and export_columns.get(name) != observed_columns:
+                    errors.append(f"{name}: columns differ from indexed records")
+            except (OSError, ValueError, TypeError, csv.Error) as exc:
+                errors.append(f"{name} export cannot be read: {exc}")
+    if count != expected:
+        errors.append(f"{count} indexed records for {expected} cases")
+    if failed:
+        errors.append(f"{len(failed)} simulations failed")
+    return {"batch": str(directory), "expected_cases": expected, "indexed_records": count,
             "failed_simulations": failed, "complete": not errors, "errors": errors}
 
 
 def recover_exports(batch: Path) -> dict:
     """Explicitly rebuild both derived exports after the original writer has stopped."""
     directory = Path(batch).expanduser().resolve()
+    manifest = read_manifest(directory)
+    if manifest.get("schema_version") == MANIFEST_VERSION:
+        check_artifacts(directory, manifest)
+        if export_records(directory, manifest) is None:
+            raise StorageError("No indexed records to recover")
+        return _verify_current(directory, manifest)
     manifest, rows = _records(directory)
     if not rows:
         raise StorageError("No indexed records to recover")
-    export_dataframe(_frame(rows), directory, stem="batch_results")
+    export_dataframe(frame_for_rows(rows), directory, stem="batch_results")
     manifest["results"] = rows
     write_json(directory / "batch_manifest.json", manifest)
     return verify_batch(directory)

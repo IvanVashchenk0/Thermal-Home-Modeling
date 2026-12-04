@@ -14,6 +14,7 @@ from thermal_home_modeling.experiments import cpu_resources
 from thermal_home_modeling.experiments.mvp_batch import worker_limit
 from thermal_home_modeling.experiments.residential import run_residential_batch, resume_residential_batch
 from thermal_home_modeling.storage.residential_integrity import recover_exports, verify_batch
+from thermal_home_modeling.storage.residential_campaign import iter_plan, iter_records, write_record
 from thermal_home_modeling.storage.result_store import export_dataframe
 
 
@@ -97,8 +98,13 @@ def test_verify_and_recover_interrupted_export(residential, monkeypatch):
             export_dataframe(batch.frame.iloc[:1], batch.directory, stem="batch_results")
     manifest_path = batch.directory / "batch_manifest.json"
     manifest = json.loads(manifest_path.read_text())
-    manifest["results"] = []  # An interruption can leave the manifest behind indexed records.
-    manifest_path.write_text(json.dumps(manifest))
+    legacy_rows = list(iter_records(batch.directory, manifest))
+    plan = list(iter_plan(batch.directory, manifest))
+    legacy = {key: manifest[key] for key in ("batch_id", "workflow", "status")}
+    legacy.update(cases=[p["case"] for p in plan], input_signatures=[p["input_signature"] for p in plan], results=[])
+    for index, row in enumerate(legacy_rows):
+        (batch.directory / "records" / f"{index:08d}.json").write_text(json.dumps(row))
+    manifest_path.write_text(json.dumps(legacy))
     assert not verify_batch(batch.directory)["complete"]
     report = recover_exports(batch.directory)
     assert report["complete"] and report["indexed_records"] == 2
@@ -113,14 +119,15 @@ def test_verifier_detects_missing_failed_and_duplicate_records(residential):
     records = sorted((batch.directory / "records").glob("*.json"))
     first = json.loads(records[0].read_text())
     second = json.loads(records[1].read_text())
+    second.pop("record_sha256")
     second["simulation_id"] = first["simulation_id"]
-    records[1].write_text(json.dumps(second))
+    write_record(batch.directory, 1, second)
     with pytest.raises(StorageError, match="duplicate simulation ID"):
         verify_batch(batch.directory)
     records[1].unlink()
     assert not verify_batch(batch.directory)["complete"]
     second["simulation_id"] = batch.frame.iloc[1].simulation_id
     second["success"] = False
-    records[1].write_text(json.dumps(second))
+    write_record(batch.directory, 1, second)
     report = verify_batch(batch.directory)
     assert not report["complete"] and report["failed_simulations"] == [second["simulation_id"]]

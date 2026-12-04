@@ -19,6 +19,7 @@ from thermal_home_modeling.experiments.residential import prepare_residential_ca
 from thermal_home_modeling.experiments.residential_progress import CampaignStop
 from thermal_home_modeling.models.residential import ResidentialInput
 from thermal_home_modeling.storage.residential_submission import resume_inputs
+from thermal_home_modeling.storage.residential_campaign import MANIFEST_VERSION, check_artifacts, read_manifest
 from thermal_home_modeling.utilities.files import write_json
 from thermal_home_modeling.errors import ConfigurationError
 
@@ -41,6 +42,7 @@ def submit_campaign(cases, *, mode='parallel', workers=4, reuse=True, experiment
              'input_root':str(paths.input.resolve()),'output_root':str(paths.output.resolve()),
              'energyplus_exe':str(installation.executable),'timeout_seconds':settings.timeout_seconds,
              'checkpoint_interval':settings.checkpoint_interval,'progress_interval':settings.progress_interval,
+             'cache_validation_workers':settings.cache_validation_workers,
              'experiment':experiment,'parent_batch':parent_batch,'batch_directory':str(batch.resolve())}
     for name,obj in [('request',request),('catalog',catalog),('mappings',mappings),('assumptions',assumptions)]:
         write_json(job/(name+'.json'),obj)
@@ -61,8 +63,9 @@ def submit_campaign(cases, *, mode='parallel', workers=4, reuse=True, experiment
 
 def submit_resume(batch, **options):
     batch=Path(batch)
-    manifest=json.loads((batch/'batch_manifest.json').read_text())
-    if manifest.get('workflow')!='residential_v0': raise ConfigurationError('Residential batch required')
+    manifest=read_manifest(batch)
+    if manifest.get("schema_version") == MANIFEST_VERSION:
+        check_artifacts(batch, manifest)
     cases=resume_inputs(batch, manifest)
     return submit_campaign(cases,catalog=json.loads((batch/'catalog_snapshot.json').read_text()),
         mappings=json.loads((batch/'mapping_snapshot.json').read_text()),assumptions=json.loads((batch/'assumptions_snapshot.json').read_text()),
@@ -133,7 +136,9 @@ def run_job(job):
         write_json(job/'status.json',state)
         started=time.perf_counter()
         try:
-            settings=replace(Settings.from_env(**{key: request.get(key) for key in ("checkpoint_interval", "progress_interval")}),
+            settings=replace(Settings.from_env(**{key: request.get(key) for key in (
+                                 "checkpoint_interval", "progress_interval", "cache_validation_workers"
+                             )}),
                              energyplus_exe=request["energyplus_exe"], timeout_seconds=request["timeout_seconds"])
             installation=detect_energyplus(settings.energyplus_exe)
             paths=MVPPaths(Path(request['input_root']),Path(request['output_root']))

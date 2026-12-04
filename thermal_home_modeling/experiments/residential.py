@@ -1,15 +1,18 @@
 """Residential planning/checkpoints on the shared coordinator, runner and SQL parser."""
+from array import array
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from itertools import product
 import json
 import logging
+import os
+import subprocess
 from pathlib import Path
 import time
 import statistics
 from uuid import uuid4
 
-import pandas as pd
 
 from thermal_home_modeling.catalogs.workbook import load_catalog
 from thermal_home_modeling.config.mvp_config import MVPPaths
@@ -26,8 +29,10 @@ from thermal_home_modeling.experiments.cpu_resources import cpu_limits
 from thermal_home_modeling.experiments.mvp_batch import BatchOutcome, BatchProgress, worker_limit
 from thermal_home_modeling.experiments.mvp_real import read_warnings
 from thermal_home_modeling.models.residential import ResidentialInput
-from thermal_home_modeling.storage.result_store import export_dataframe
-from thermal_home_modeling.storage.residential_submission import freeze_submission, read_submission, resume_inputs
+from thermal_home_modeling.storage.residential_campaign import (
+    MANIFEST_VERSION, check_artifacts, export_records, iter_plan, read_manifest, write_plan, write_record,
+)
+from thermal_home_modeling.storage.residential_submission import freeze_submission, iter_submission, resume_inputs
 from thermal_home_modeling.utilities.files import file_digest, fingerprint, write_json
 from thermal_home_modeling.weather.discovery import discover_weather
 
@@ -71,8 +76,16 @@ def case_outputs(raw, generated):
     return SQLiteResultParser(OutputConfig()).parse_raw_annual_variables(raw, LOAD_VARIABLES, key=PARSER_CONFIG['key'])
 
 
-def _cached(paths, signature, candidates=None):
-    # Only compact records are scanned; at most a matching candidate SQL is opened.
+def _cached(paths, signature, candidates=None, *, timings=None):
+    # Only matching candidate SQL is opened.
+    def digest(path):
+        started = time.perf_counter()
+        try:
+            return file_digest(path)
+        finally:
+            if timings is not None:
+                timings["cache_checksum_seconds"] = timings.get("cache_checksum_seconds", 0) + time.perf_counter() - started
+
     for path in (candidates if candidates is not None else sorted(paths.output.glob("res_*/result.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)):
         try:
             result = json.loads(path.read_text())
@@ -84,13 +97,18 @@ def _cached(paths, signature, candidates=None):
                 continue
             if raw.resolve() != (path.parent / "energyplus").resolve() or fingerprint(manifest["effective_inputs"]) != signature:
                 continue
-            if file_digest(generated) != result["model_sha256"] or file_digest(raw / "eplusout.sql") != result["sql_sha256"]:
+            if digest(generated) != result["model_sha256"] or digest(raw / "eplusout.sql") != result["sql_sha256"]:
                 continue
             if generated.suffix.lower() != ".idf" and fingerprint(json.loads(generated.read_text())) != fingerprint(manifest["effective_inputs"]["model"]):
                 continue
             if EnergyPlusRunner._check_completion(raw, result["return_code"])[0]:
                 continue
-            outputs = case_outputs(raw, generated)
+            started = time.perf_counter()
+            try:
+                outputs = case_outputs(raw, generated)
+            finally:
+                if timings is not None:
+                    timings["cache_sqlite_parsing_seconds"] = timings.get("cache_sqlite_parsing_seconds", 0) + time.perf_counter() - started
             if outputs != result["outputs"]:
                 continue
             return {**result, "cached": True}
@@ -99,40 +117,39 @@ def _cached(paths, signature, candidates=None):
     return None
 
 
-def prepare_residential_cases(cases, catalog, mappings, assumptions, installation, paths, *, reuse=True,
-                              progress=None, check=None, timings=None):
-    plans = []
-    prepare_start = time.perf_counter()
-    from thermal_home_modeling.experiments.residential_design import physical_identity
-    executable_hash = file_digest(installation.executable)
+def _input_identity(installation):
     from thermal_home_modeling.energyplus.residential_native import _CONFIG
-    native_catalog_hash = fingerprint(_CONFIG)
-    native_generator_hash = file_digest(Path(__file__).resolve().parents[1]/'energyplus/residential_native.py')
-    candidates = {}
-    weather_hashes, identities = {}, set()
-    for case in cases:
-        if check:
-            check()
-        if progress:
-            progress.publish()
-        if case.model_kind == 'v37':
-            from thermal_home_modeling.energyplus.residential_native import _CONFIG
-            if not installation.version.startswith('26.2.0'):
-                raise ConfigurationError('Native research models require EnergyPlus 26.2.0')
+    return _CONFIG, file_digest(installation.executable), fingerprint(_CONFIG), file_digest(
+        Path(__file__).resolve().parents[1] / "energyplus/residential_native.py"
+    )
+
+
+def _native_effective(case, installation, identity, weather_hashes):
+    _, executable_hash, native_catalog_hash, native_generator_hash = identity
+    return {"configuration": case.to_dict(), "catalog": native_catalog_hash,
+            "generator_revision": "residential-native-26.2-1", "generator_sha256": native_generator_hash,
+            "weather_sha256": weather_hashes[case.weather_file], "energyplus_version": installation.version,
+            "executable_sha256": executable_hash, "parser_configuration": "supply-air-and-zone-total-j-v1"}
+
+
+def _plan_cases(cases, catalog, mappings, assumptions, installation, identity, weather_hashes, *, tick=None):
+    from thermal_home_modeling.experiments.residential_design import physical_identity
+    native_config, executable_hash, _, _ = identity
+    identities = set()
+    for submitted_index, case in enumerate(cases):
+        if tick:
+            tick()
+        if case.model_kind == "v37":
+            if not installation.version.startswith("26.2.0"):
+                raise ConfigurationError("Native research models require EnergyPlus 26.2.0")
             if case.weather_file not in weather_hashes:
                 weather_hashes[case.weather_file] = file_digest(case.weather_file)
-            city = next(c for c in _CONFIG['CITIES'] if c.lower().replace(' ','_') == case.city_id)
-            if weather_hashes[case.weather_file] != _CONFIG['weather_sha256'][city]:
-                raise ConfigurationError('Native weather differs from the approved TMYx file')
-            effective = {'configuration': case.to_dict(), 'catalog': native_catalog_hash,
-                'generator_revision': 'residential-native-26.2-1',
-                'generator_sha256': native_generator_hash,
-                'weather_sha256': weather_hashes[case.weather_file], 'energyplus_version': installation.version,
-                'executable_sha256': executable_hash, 'parser_configuration': 'supply-air-and-zone-total-j-v1'}
-            signature = fingerprint(effective)
-            plans.append({'case':case, 'model':None, 'effective':effective, 'signature':signature,
-                'cached_result':None,
-                'symmetry_180_verified':False})
+            city = next(c for c in native_config["CITIES"] if c.lower().replace(" ", "_") == case.city_id)
+            if weather_hashes[case.weather_file] != native_config["weather_sha256"][city]:
+                raise ConfigurationError("Native weather differs from the approved TMYx file")
+            effective = _native_effective(case, installation, identity, weather_hashes)
+            yield dict(case=case, model=None, effective=effective, signature=fingerprint(effective),
+                       cached_result=None, symmetry_180_verified=False, submitted_index=submitted_index)
             continue
         model = generate_residential_model(case, catalog, mappings, assumptions, installation.version)
         if symmetric_180(model) and case.orientation_deg >= 180:
@@ -144,8 +161,6 @@ def prepare_residential_cases(cases, catalog, mappings, assumptions, installatio
         if physical in identities:
             continue
         identities.add(physical)
-        # Full workbook hashes are provenance, not physical cache identity. Only
-        # relevant catalog/model values participate, so note/price edits do not rerun physics.
         relevant_catalog = {"wall_mapping": catalog["wall_assemblies"][case.wall_id]["value"]["mapping"],
                             "house": {key: catalog["houses"][case.house_id]["value"][key] for key in ("stories", "floor_area_ft2")},
                             "attic_r_ip": case.attic_r_ip}
@@ -153,59 +168,118 @@ def prepare_residential_cases(cases, catalog, mappings, assumptions, installatio
                      "weather_sha256": weather_hashes[case.weather_file], "weather_path": str(case.weather_file),
                      "energyplus_version": installation.version, "executable_sha256": executable_hash,
                      "parser_configuration": PARSER_CONFIG, "generator_revision": "residential-v0-1"}
-        signature = fingerprint(effective)
-        plans.append({"case": case, "model": model, "effective": effective, "signature": signature,
-                      "cached_result": None,
-                      "symmetry_180_verified": symmetric_180(model)})
-    if progress:
-        progress.set_total(len(plans))
-    if timings is not None:
-        timings["configuration_preparation_seconds"] = time.perf_counter() - prepare_start
-    if reuse:
-        started = time.perf_counter()
-        if progress:
-            progress.phase("cache_indexing")
-        for path in paths.output.glob("res_*/result.json"):
-            if check:
-                check()
+        yield dict(case=case, model=model, effective=effective, signature=fingerprint(effective), cached_result=None,
+                   symmetry_180_verified=symmetric_180(model), submitted_index=submitted_index)
+
+
+def _cache_index(paths, signatures, *, tick=None, monitor=None):
+    candidates = {}
+    if not paths.output.is_dir():
+        return candidates
+    with os.scandir(paths.output) as entries:
+        for entry in entries:
+            if tick:
+                tick()
+            if not entry.name.startswith("res_"):
+                continue
+            path = Path(entry.path) / "result.json"
             try:
                 row = json.loads(path.read_text())
-                if row.get("success"):
-                    candidates.setdefault(row["input_signature"], []).append((path.stat().st_mtime_ns, path))
-            except (OSError, ValueError, KeyError, AttributeError):
+                signature = row.get("input_signature")
+                if row.get("success") and signature in signatures:
+                    candidates.setdefault(signature, []).append((path.stat().st_mtime_ns, path))
+            except (OSError, ValueError, TypeError, AttributeError):
                 pass
-            if progress:
-                progress.data["cache_records_scanned"] += 1
-                progress.publish()
-        if timings is not None:
-            timings["cache_indexing_seconds"] = time.perf_counter() - started
-        started = time.perf_counter()
-        if progress:
-            progress.data["cache_validation_total_cases"] = len(plans)
-            progress.phase("cache_validation")
+            if monitor:
+                monitor.data["cache_records_scanned"] += 1
+    return candidates
+
+
+def _validate_candidates(paths, signature, candidates, check=None):
+    timings = {}
+    checked = 0
+    for _, path in sorted(candidates, key=lambda item: (-item[0], str(item[1]))):
+        if check:
+            check()
+        checked += 1
+        hit = _cached(paths, signature, (path,), timings=timings)
+        if hit:
+            return hit, checked, timings
+    return None, checked, timings
+
+
+def prepare_residential_cases(cases, catalog, mappings, assumptions, installation, paths, *, reuse=True, check=None):
+    """Materialized preparation for preflight and existing callers."""
+    started = time.perf_counter()
+    plans = list(_plan_cases(cases, catalog, mappings, assumptions, installation, _input_identity(installation), {}, tick=check))
+    if reuse:
+        candidates = _cache_index(paths, {p["signature"] for p in plans}, tick=check)
         for plan in plans:
             if check:
                 check()
-            matches = sorted(candidates.get(plan["signature"], ()), key=lambda item: (-item[0], str(item[1])))
-            for _, path in matches:
-                if check:
-                    check()
-                hit = _cached(paths, plan["signature"], (path,))
-                if progress:
-                    progress.data["cache_candidates_checked"] += 1
-                    progress.data["accepted_cache_hits" if hit else "rejected_cache_candidates"] += 1
-                    progress.publish()
-                if hit:
-                    plan["cached_result"] = hit
-                    break
-            if progress:
-                progress.data["cache_validation_completed_cases"] += 1
-                progress.publish()
-        if timings is not None:
-            timings["cache_validation_seconds"] = time.perf_counter() - started
+            plan["cached_result"], _, _ = _validate_candidates(paths, plan["signature"],
+                                                               candidates.get(plan["signature"], ()), check)
+    elapsed = time.perf_counter() - started
     for plan in plans:
-        plan['preparation_wall_seconds'] = time.perf_counter()-prepare_start
+        plan["preparation_wall_seconds"] = elapsed
     return plans
+
+
+def _validate_plan_cache(paths, plans, candidates, workers, stop, tick, report, monitor):
+    def validate(plan):
+        return _validate_candidates(paths, plan["input_signature"], candidates.get(plan["input_signature"], ()), stop.check)
+
+    if workers == 1:
+        for plan in plans:
+            tick()
+            if plan["input_signature"] in candidates:
+                monitor.data["active_cache_validators"] = 1
+                try:
+                    report(plan["ordinal"], validate(plan))
+                finally:
+                    monitor.data["active_cache_validators"] = 0
+            else:
+                report(plan["ordinal"], (None, 0, {}))
+        return
+
+    planned = iter(plans)
+    pending = {}
+    executor = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="residential-cache")
+    try:
+        exhausted = False
+        while pending or not exhausted:
+            tick()
+            while not exhausted and len(pending) < workers:
+                tick()
+                plan = next(planned, None)
+                if plan is None:
+                    exhausted = True
+                elif plan["input_signature"] not in candidates:
+                    report(plan["ordinal"], (None, 0, {}))
+                else:
+                    pending[executor.submit(validate, plan)] = plan["ordinal"]
+                    monitor.data["active_cache_validators"] = len(pending)
+            done, _ = wait(pending, timeout=0.2, return_when=FIRST_COMPLETED)
+            for future in done:
+                ordinal = pending.pop(future)
+                monitor.data["active_cache_validators"] = len(pending)
+                report(ordinal, future.result())
+    except BaseException as original:
+        try:
+            monitor.phase("draining")
+        except Exception as secondary:
+            original.add_note(f"Could not report cache drain: {secondary}")
+        executor.shutdown(wait=True, cancel_futures=True)
+        for future, ordinal in pending.items():
+            if not future.cancelled() and future.exception() is None:
+                try:
+                    report(ordinal, future.result())
+                except Exception as secondary:
+                    original.add_note(f"Could not commit cache hit {ordinal}: {secondary}")
+        raise
+    finally:
+        executor.shutdown(wait=True, cancel_futures=True)
+        monitor.data["active_cache_validators"] = 0
 
 
 def execute_residential_case(plan, catalog, assumptions, paths, installation, settings, campaign_directory):
@@ -264,7 +338,9 @@ def execute_residential_case(plan, catalog, assumptions, paths, installation, se
         result['stage_timings'] = dict(stages, energyplus_seconds=result['energyplus_runtime_seconds'], transition_seconds=0)
         result['warnings'] = read_warnings(raw)
         result["finished_at"] = datetime.now(timezone.utc).isoformat()
+        persistence = time.perf_counter()
         write_json(directory / "result.json", result)
+        result["stage_timings"]["simulation_record_persistence_seconds"] = time.perf_counter() - persistence
     return result
 
 
@@ -290,10 +366,23 @@ def residential_index_row(batch_id, result):
     return row
 
 
+def _git_provenance():
+    root = Path(__file__).resolve().parents[2]
+    try:
+        commit = subprocess.check_output(("git", "rev-parse", "HEAD"), cwd=root, stderr=subprocess.DEVNULL,
+                                         text=True, timeout=5).strip()
+        dirty = bool(subprocess.check_output(("git", "status", "--porcelain"), cwd=root, stderr=subprocess.DEVNULL,
+                                             timeout=5).strip())
+        return {"commit": commit, "dirty": dirty}
+    except (OSError, subprocess.SubprocessError):
+        return {"commit": None, "dirty": None}
+
+
 def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allow_large=False, on_progress=None,
                           settings=None, installation=None, paths=None, catalog=None, mappings=None, assumptions=None,
                           parent_batch=None, experiment=None, batch_directory=None, selection=None,
                           weather_root=None, stop=None, expected_signatures=None):
+    start = time.perf_counter()
     settings = settings or Settings.from_env()
     paths = paths or MVPPaths.default()
     catalog = catalog or load_catalog()
@@ -302,30 +391,47 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
     if not cases and selection is None:
         raise ConfigurationError("A batch needs at least one valid case")
     stop = stop or CampaignStop()
-    start = time.perf_counter()
     batch_id = Path(batch_directory).name if batch_directory else "residential_" + uuid4().hex
     directory = Path(batch_directory).resolve() if batch_directory else paths.output / "batches" / batch_id
     directory.mkdir(parents=True, exist_ok=False)
-    write_json(directory / "catalog_snapshot.json", catalog)
-    write_json(directory / "mapping_snapshot.json", mappings)
-    if selection is not None or any(c.model_kind == "v37" for c in cases):
+    if selection is not None or any(case.model_kind == "v37" for case in cases):
         from thermal_home_modeling.energyplus.residential_native import _CONFIG
         assumptions = dict(assumptions, v37=_CONFIG)
-    write_json(directory / "assumptions_snapshot.json", assumptions)
     source = freeze_submission(directory, cases, selection=selection, weather_root=weather_root)
+    if selection is not None:
+        experiment = dict(experiment or {}, selection_sha256=source["files"]["selected_cases.csv"])
+    snapshots = {"catalog_snapshot.json": catalog, "mapping_snapshot.json": mappings,
+                 "assumptions_snapshot.json": assumptions}
     if experiment is not None:
-        write_json(directory / "experiment.json", experiment)
+        snapshots["experiment.json"] = experiment
+    for name, payload in snapshots.items():
+        write_json(directory / name, payload)
+    artifacts = {name: file_digest(directory / name) for name in (*snapshots, "submission.json")}
+    artifacts.update(source["files"])
+    cases = None
     limits = cpu_limits()
     requested_workers = workers if workers is not None else "auto"
-    manifest = {"batch_id": batch_id, "workflow": "residential_v0", "status": "running", "mode": mode,
-                "max_workers": worker_limit(mode, workers, max(1, source["count"])),
-                "requested_workers": requested_workers, "cpu_limits": limits, "parent_batch": parent_batch,
-                "cases": [], "case_states": [], "input_signatures": [], "results": [],
-                "catalog_revision": catalog["workbook_sha256"], "started_at": datetime.now(timezone.utc).isoformat()}
+    limit = worker_limit(mode, workers, max(1, source["count"]))
+    cache_workers = min(settings.cache_validation_workers, limits["available_cpus"])
+    execution_settings = dict(checkpoint_interval=settings.checkpoint_interval,
+                              progress_interval=settings.progress_interval, cache_reuse=reuse,
+                              cache_validation_workers_requested=settings.cache_validation_workers,
+                              cache_validation_workers_effective=cache_workers if reuse else 0,
+                              timeout_seconds=settings.timeout_seconds)
+    manifest = dict(schema_version=MANIFEST_VERSION, batch_id=batch_id, workflow="residential_v0",
+                    status="running", mode=mode, max_workers=limit, requested_workers=requested_workers,
+                    cpu_limits=limits, parent_batch=parent_batch, artifact_sha256=artifacts,
+                    requested_cases=source["count"], catalog_revision=catalog["workbook_sha256"],
+                    started_at=datetime.now(timezone.utc).isoformat(), execution_settings=execution_settings)
     monitor = ResidentialProgress(directory, source["count"], settings.progress_interval, start)
-    records = {}
+    states = [] if on_progress is not None else None
+    runtimes = array("d")
+    stage_totals = {}
+    cache_timings = {}
     timings = dict(checkpoint_seconds=0.0, checkpoint_bytes=0, export_seconds=0.0,
-                   batch_record_persistence_seconds=0.0, coordinator_event_seconds=0.0)
+                   batch_record_persistence_seconds=0.0, coordinator_event_seconds=0.0,
+                   worker_submit_to_start_seconds=0.0, worker_completion_to_refill_seconds=0.0, cache_indexing_seconds=0.0,
+                   cache_validation_seconds=0.0)
     last_checkpoint = float("-inf")
 
     def checkpoint(force=False):
@@ -335,54 +441,57 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
             return
         last_checkpoint = now
         path = directory / "batch_manifest.json"
-        manifest["results"] = [records[index] for index in sorted(records)]
-        write_json(path, manifest)
+        manifest["committed_records"] = monitor.data["completed_configurations"]
+        write_json(path, manifest, compact=True)
         timings["checkpoint_seconds"] += time.perf_counter() - now
         timings["checkpoint_bytes"] += path.stat().st_size
 
-    def export():
+    def export(*, expected_count=None):
         started = time.perf_counter()
-        frame = pd.DataFrame([records[index] for index in sorted(records)])
-        for field in ("heating_load_j", "cooling_load_j", "runtime_seconds", "original_runtime_seconds"):
-            if field in frame:
-                frame[field] = frame[field].astype("Float64")
-        if not frame.empty:
-            export_dataframe(frame, directory, stem="batch_results")
-        timings["export_seconds"] += time.perf_counter() - started
-        return frame
+        try:
+            if expected_count is not None or monitor.data["completed_configurations"]:
+                return export_records(directory, manifest, expected_count=expected_count)
+        finally:
+            timings["export_seconds"] += time.perf_counter() - started
 
     def details():
-        if on_progress is None:
+        if states is None:
             return
         data = monitor.data
         on_progress(BatchProgress(batch_id, data["total_configurations"], data["completed_configurations"],
                     data["active_workers"], data["completed_configurations"] - data["failed_simulations"],
                     data["failed_simulations"], data["cached_configurations"], time.perf_counter() - start,
-                    [dict(state) for state in manifest["case_states"]]))
+                    [dict(state) for state in states]))
+
+    def commit(index, result, *, from_worker):
+        row = residential_index_row(batch_id, result)
+        persistence = time.perf_counter()
+        write_record(directory, index, row)
+        timings["batch_record_persistence_seconds"] += time.perf_counter() - persistence
+        if states is not None:
+            states[index].update(status=row["status"], runtime_seconds=row["runtime_seconds"])
+        monitor.committed(row, from_worker=from_worker)
+        if not row["cached"]:
+            if row["runtime_seconds"] is not None:
+                runtimes.append(row["runtime_seconds"])
+            for key, value in result.get("stage_timings", {}).items():
+                if value is not None:
+                    stage_totals[key] = stage_totals.get(key, 0) + value
 
     def remember(kind, index, result):
-        started = time.perf_counter()
-        state = manifest["case_states"][index]
         if kind == "started":
-            state["status"] = "Running"
+            if states is not None:
+                states[index]["status"] = "Running"
             monitor.entered()
         else:
-            row = residential_index_row(batch_id, result)
-            persistence = time.perf_counter()
-            write_json(directory / "records" / f"{index:08d}.json", row)
-            timings["batch_record_persistence_seconds"] += time.perf_counter() - persistence
-            records[index] = row
-            state.update(status=row["status"], runtime_seconds=row["runtime_seconds"])
-            monitor.committed(row)
-        timings["coordinator_event_seconds"] += time.perf_counter() - started
+            commit(index, result, from_worker=True)
 
     def tick():
         stop.check()
         checkpoint()
         monitor.publish()
 
-    def event(kind, index, result):
-        remember(kind, index, result)
+    def after_event(_kind):
         tick()
         details()
 
@@ -391,35 +500,98 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
     try:
         stop.check()
         installation = installation or detect_energyplus(settings.energyplus_exe)
-        if selection is not None:
-            cases = read_submission(directory, source, check=stop.check)
-        plans = prepare_residential_cases(cases, catalog, mappings, assumptions, installation, paths,
-                                          reuse=reuse, progress=monitor, check=stop.check, timings=timings)
-        if not plans:
-            raise ConfigurationError("A batch needs at least one valid case")
-        if expected_signatures is not None and expected_signatures != [p["signature"] for p in plans]:
-            raise ConfigurationError("Effective inputs changed after submission (engine, weather or generator); create a new reviewed experiment")
-        pending = sum(plan["cached_result"] is None for plan in plans)
-        limit = worker_limit(mode, workers, max(1, pending))
-        manifest.update(max_workers=limit, pending_cases_at_start=pending, cases=[p["case"].to_dict() for p in plans],
-                        input_signatures=[p["signature"] for p in plans],
-                        case_states=[{"city": catalog["locations"][p["case"].city_id]["value"]["city"],
-                                      "orientation_deg": p["case"].orientation_deg, "wall": p["case"].wall_id,
-                                      "attic": p["case"].attic_r_ip, "status": "Queued", "runtime_seconds": None}
-                                     for p in plans])
+        manifest["git"] = _git_provenance()
+        identity = _input_identity(installation)
+        manifest["energyplus"] = dict(version=installation.version, executable=str(installation.executable),
+                                      executable_sha256=identity[1])
+        weather_hashes = {}
+        v0_models = {}
+
+        def plans():
+            for ordinal, plan in enumerate(_plan_cases(
+                iter_submission(directory, source, check=stop.check), catalog, mappings, assumptions,
+                installation, identity, weather_hashes, tick=tick,
+            )):
+                if plan["model"] is not None:
+                    v0_models[ordinal] = plan
+                if states is not None:
+                    case = plan["case"]
+                    states.append(dict(city=catalog["locations"][case.city_id]["value"]["city"],
+                                       orientation_deg=case.orientation_deg, wall=case.wall_id, attic=case.attic_r_ip,
+                                       status="Queued", runtime_seconds=None))
+                yield plan
+
+        preparation = time.perf_counter()
+        manifest.update(write_plan(directory, plans(), expected_signatures=expected_signatures))
+        timings["configuration_preparation_seconds"] = time.perf_counter() - preparation
+        count = manifest["plan_count"]
+        monitor.set_total(count)
         checkpoint(force=True)
+        accepted = bytearray(count)
+        if reuse:
+            stage = time.perf_counter()
+            monitor.phase("cache_indexing")
+            signatures = set()
+            for plan in iter_plan(directory, manifest):
+                tick()
+                signatures.add(plan["input_signature"])
+            candidates = _cache_index(paths, signatures, tick=tick, monitor=monitor)
+            del signatures
+            timings["cache_indexing_seconds"] = time.perf_counter() - stage
+            monitor.data["cache_validation_total_cases"] = count
+            monitor.phase("cache_validation")
+            stage = time.perf_counter()
+
+            def validation_result(index, validation):
+                result, checked, measurement = validation
+                monitor.data["cache_candidates_checked"] += checked
+                monitor.data["rejected_cache_candidates"] += checked - bool(result)
+                monitor.data["cache_validation_completed_cases"] += 1
+                for key, value in measurement.items():
+                    cache_timings[key] = cache_timings.get(key, 0) + value
+                if result:
+                    commit(index, result, from_worker=False)
+                    accepted[index] = 1
+                    monitor.data["accepted_cache_hits"] += 1
+
+            try:
+                _validate_plan_cache(paths, iter_plan(directory, manifest), candidates, cache_workers,
+                                     stop, tick, validation_result, monitor)
+            finally:
+                timings["cache_validation_seconds"] = time.perf_counter() - stage
+            del candidates
+        pending = count - monitor.data["accepted_cache_hits"]
+        limit = worker_limit(mode, workers, max(1, pending))
+        manifest.update(max_workers=limit, pending_cases_at_start=pending)
         monitor.phase("executing")
         details()
         stop.check()
 
-        def execute(index):
-            return execute_residential_case(plans[index], catalog, assumptions, paths, installation, settings, directory)
+        def work_items():
+            for plan in iter_plan(directory, manifest):
+                ordinal = plan["ordinal"]
+                if not accepted[ordinal]:
+                    yield ordinal, plan
 
-        coordinate_cases(plans, execute, limit, event, tick, on_drain=remember)
+        def execute(row):
+            plan = v0_models.get(row["ordinal"])
+            if plan is None:
+                case = ResidentialInput(**row["case"])
+                plan = dict(case=case, model=None, symmetry_180_verified=False, cached_result=None,
+                            signature=row["input_signature"],
+                            effective=_native_effective(case, installation, identity, weather_hashes))
+            return execute_residential_case(plan, catalog, assumptions, paths, installation, settings, directory)
+
+        if pending:
+            coordinate_cases((), execute, limit, remember, tick, on_drain=remember, check_stop=stop.check,
+                             work_items=work_items(), timings=timings, after_event=after_event,
+                             on_stopping=lambda: monitor.phase("draining"))
+        v0_models.clear()
         stop.check()
     except BaseException as exc:
         phase = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
         manifest.update(status=phase, interruption=f"{type(exc).__name__}: {exc}")
+        monitor.data["active_workers"] = 0
         try:
             checkpoint(force=True)
             monitor.phase(phase)
@@ -430,7 +602,7 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
 
     monitor.phase("finalizing")
     try:
-        frame = export()
+        exported = export(expected_count=count)
         stop.check()
     except BaseException as exc:
         phase = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
@@ -443,42 +615,46 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
     checkpoint(force=True)
     monitor.phase(manifest["status"])
     elapsed = time.perf_counter() - start
-    runtimes = frame.runtime_seconds.dropna().tolist()
-    summary = {"batch_id": batch_id, "mode": mode, "max_workers": limit, "requested_workers": requested_workers,
-               "cpu_limits": limits, "pending_cases_at_start": pending, "total_cases": len(plans),
-               "succeeded": len(frame) - data["failed_simulations"], "failed": data["failed_simulations"],
-               "cached_cases": data["cached_configurations"], "newly_executed_cases": len(runtimes),
-               "wall_clock_seconds": elapsed, "catalog_revision": catalog["workbook_sha256"],
-               "research_validated": False, "sum_energyplus_runtime_seconds": sum(runtimes),
-               "mean_energyplus_runtime_seconds": statistics.mean(runtimes) if runtimes else None,
-               "median_energyplus_runtime_seconds": statistics.median(runtimes) if runtimes else None,
-               "new_successful_simulations_per_minute": 60 * data["new_successful_simulations"] / elapsed,
-               "completed_configurations_per_minute": 60 * len(frame) / elapsed,
-               "case_set_signature": fingerprint(sorted(frame.input_signature.tolist())),
-               "benchmark_eligible": not data["failed_simulations"] and not data["cached_configurations"]
-                                     and len(runtimes) == len(frame),
-               "csv_path": str(directory / "batch_results.csv"), "parquet_path": str(directory / "batch_results.parquet"),
-               "preparation_wall_seconds": plans[0].get("preparation_wall_seconds", 0),
-               "progress_seconds": monitor.seconds, "progress_bytes": monitor.bytes,
-               "checkpoint_interval": settings.checkpoint_interval, "progress_interval": settings.progress_interval,
-               **timings}
-    stage_totals = {}
-    for row in records.values():
-        for key, value in json.loads(row.get("stage_timings_json", "{}")).items():
-            if value is not None and not row["cached"]:
-                stage_totals[key] = stage_totals.get(key, 0) + value
-    summary["stage_timings_worker_seconds"] = stage_totals
+    summary = dict(batch_id=batch_id, mode=mode, max_workers=limit, requested_workers=requested_workers,
+                   cpu_limits=limits, pending_cases_at_start=pending, total_cases=count,
+                   succeeded=count - data["failed_simulations"], failed=data["failed_simulations"],
+                   cached_cases=data["cached_configurations"], newly_executed_cases=len(runtimes),
+                   wall_clock_seconds=elapsed, catalog_revision=catalog["workbook_sha256"],
+                   research_validated=False, sum_energyplus_runtime_seconds=sum(runtimes),
+                   mean_energyplus_runtime_seconds=statistics.mean(runtimes) if runtimes else None,
+                   median_energyplus_runtime_seconds=statistics.median(runtimes) if runtimes else None,
+                   new_successful_simulations_per_minute=60 * data["new_successful_simulations"] / elapsed,
+                   completed_configurations_per_minute=60 * count / elapsed,
+                   case_set_signature=manifest["case_set_signature"],
+                   benchmark_eligible=not data["failed_simulations"] and not data["cached_configurations"]
+                   and len(runtimes) == count,
+                   csv_path=str(exported[0]), parquet_path=str(exported[1]),
+                   stage_timings_worker_seconds=stage_totals, cache_timings_worker_seconds=cache_timings,
+                   git=manifest["git"], energyplus=manifest["energyplus"], **execution_settings)
+    execution_duration = monitor.execution_finished - monitor.execution_started
+    summary.update(timings, preparation_wall_seconds=monitor.execution_started - start,
+                   execution_wall_seconds=execution_duration, progress_seconds=monitor.seconds,
+                   progress_bytes=monitor.bytes, effective_energyplus_concurrency=(
+                       sum(runtimes) / (limit * execution_duration) if execution_duration and pending else None
+                   ))
     write_json(directory / "batch_summary.json", summary)
-    return BatchOutcome(batch_id, directory, frame, summary)
+    return BatchOutcome(batch_id, directory, None, summary)
 
 
 def resume_residential_batch(directory, **kwargs):
     """New campaign attempt from immutable prior snapshots; valid finished cases are reused."""
     directory = Path(directory)
-    manifest = json.loads((directory / "batch_manifest.json").read_text())
-    if manifest.get("workflow") != "residential_v0":
-        raise ConfigurationError("Resume requires a residential batch")
-    cases = resume_inputs(directory, manifest)
+    manifest = read_manifest(directory)
+    if manifest.get("schema_version") == MANIFEST_VERSION:
+        check_artifacts(directory, manifest)
+        source = json.loads((directory / "submission.json").read_text())
+        if source["kind"] == "native_selection":
+            kwargs.update(selection=directory / "selected_cases.csv", weather_root=source["weather_root"])
+            cases = None
+        else:
+            cases = resume_inputs(directory, manifest)
+    else:
+        cases = resume_inputs(directory, manifest)
     return run_residential_batch(cases, catalog=json.loads((directory / "catalog_snapshot.json").read_text()),
         mappings=json.loads((directory / "mapping_snapshot.json").read_text()),
         assumptions=json.loads((directory / "assumptions_snapshot.json").read_text()), parent_batch=manifest["batch_id"],

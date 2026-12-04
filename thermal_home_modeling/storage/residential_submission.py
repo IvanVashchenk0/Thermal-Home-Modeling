@@ -32,26 +32,38 @@ def freeze_submission(directory, cases, *, selection=None, weather_root=None):
     return source
 
 
-def read_submission(directory, source=None, *, check=None):
+def iter_submission(directory, source=None, *, check=None):
     source = source or json.loads((directory / "submission.json").read_text())
     for name, digest in source["files"].items():
         if file_digest(directory / name) != digest:
             raise StorageError(f"Submitted campaign checksum differs: {name}")
     if source["kind"] == "native_selection":
-        from thermal_home_modeling.experiments.residential_native_design import native_cases
-        return native_cases(directory / "selected_cases.csv", source["weather_root"], check=check)
+        from thermal_home_modeling.experiments.residential_native_design import iter_native_cases
+        yield from iter_native_cases(directory / "selected_cases.csv", source["weather_root"], check=check)
+        return
     with (directory / "submitted_cases.jsonl").open(encoding="utf-8") as handle:
-        cases = []
-        for line in handle:
+        count = 0
+        for count, line in enumerate(handle, 1):
             if check:
                 check()
-            cases.append(ResidentialInput(**json.loads(line)))
-    if len(cases) != source["count"]:
+            yield ResidentialInput(**json.loads(line))
+    if count != source["count"]:
         raise StorageError("Submitted campaign case count differs")
-    return cases
+
+
+class SubmittedCases:
+    def __init__(self, directory, source=None):
+        self.directory = directory
+        self.source = source or json.loads((directory / "submission.json").read_text())
+
+    def __len__(self):
+        return self.source["count"]
+
+    def __iter__(self):
+        return iter_submission(self.directory, self.source)
 
 
 def resume_inputs(directory, manifest):
     if manifest.get("cases"):
         return [ResidentialInput(**row) for row in manifest["cases"]]
-    return read_submission(directory)
+    return SubmittedCases(directory)

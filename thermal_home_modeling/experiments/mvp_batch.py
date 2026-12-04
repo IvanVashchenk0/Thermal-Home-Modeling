@@ -84,12 +84,18 @@ class BatchProgress:
     rows: list[dict]
 
 
-@dataclass
 class BatchOutcome:
-    batch_id: str
-    directory: Path
-    frame: pd.DataFrame
-    summary: dict
+    def __init__(self, batch_id: str, directory: Path, frame: pd.DataFrame | None, summary: dict):
+        self.batch_id = batch_id
+        self.directory = directory
+        self._frame = frame
+        self.summary = summary
+
+    @property
+    def frame(self) -> pd.DataFrame:
+        if self._frame is None:
+            self._frame = pd.read_parquet(self.directory / "batch_results.parquet")
+        return self._frame
 
 
 def batch_frame(rows: list[dict]) -> pd.DataFrame:
@@ -224,9 +230,12 @@ def run_mvp_batch(weather_files: Iterable[Path], orientations: Iterable[float], 
                 row["weather_label"] = weather_labels.get(row["weather_file"], row["weather_label"])
                 records[index] = row
                 states[index].update(status=row["status"], runtime_seconds=row["energyplus_runtime_seconds"])
+
+        def after_event(kind):
+            if kind == "finished":
                 checkpoint()
             progress()
-        coordinate_cases(cases, execute, limit, on_event, progress)
+        coordinate_cases(cases, execute, limit, on_event, progress, after_event=after_event)
     except BaseException as exc:
         manifest.update(status="interrupted" if isinstance(exc, KeyboardInterrupt) else "failed",
                         error=f"{type(exc).__name__}: {exc}")

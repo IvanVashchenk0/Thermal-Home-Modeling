@@ -130,7 +130,9 @@ Real EnergyPlus integration checks are optional. The commercial demonstration an
 earlier generic CLI workflows remain in the source for compatibility, but the
 Streamlit product surface is residential results only. There is no finance, carbon,
 optimization, regression, or real equipment efficiency. For Talon setup and staged
-Slurm commands, see [docs/talon.md](docs/talon.md). Talon execution remains unverified.
+Slurm commands, see [the Talon runbook](docs/talon.md). The
+[residential scalability report](docs/residential_scalability.md) records local
+regression tests, synthetic benchmarks, and measurements for the two phases.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the execution path and artifact
 map, and [docs/flexible_residential_campaigns.md](docs/flexible_residential_campaigns.md)

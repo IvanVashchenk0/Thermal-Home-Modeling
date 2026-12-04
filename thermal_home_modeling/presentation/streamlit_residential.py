@@ -25,13 +25,27 @@ def render_residential(paths: MVPPaths | None = None) -> None:
     """Render existing results; this module never imports execution code."""
     paths = paths or MVPPaths.default()
     indexes = batch_indexes(paths)
-    if not indexes:
+    exported = [str(path.parent) for path in indexes]
+    active = [str(path.parent) for path in paths.output.glob("batches/residential_*/progress.json")
+              if str(path.parent) not in exported]
+    if not indexes and not active:
         st.info(f"No residential batch results found under {paths.output / 'batches'}.")
         st.caption("Run residential-batch from the command line, then refresh this page.")
         return
 
-    campaign = st.selectbox("Campaign", ["All campaigns", *[str(p.parent) for p in indexes]],
+    campaign = st.selectbox("Campaign", ["All campaigns", *exported, *sorted(active)],
                             index=1, format_func=lambda value: Path(value).name if value != "All campaigns" else value)
+    if campaign != "All campaigns":
+        progress_path = Path(campaign) / "progress.json"
+        if progress_path.is_file():
+            with st.expander("Campaign progress", expanded=campaign in active):
+                try:
+                    st.json(json.loads(progress_path.read_text()))
+                except (OSError, ValueError) as exc:
+                    st.error(f"Could not read campaign progress: {exc}")
+    if campaign in active or not indexes:
+        st.info("The selected campaign has no exported dataset yet.")
+        return
     chosen = indexes if campaign == "All campaigns" else [Path(campaign) / "batch_results.parquet"]
     try:
         frame = pd.concat((pd.read_parquet(path) for path in chosen), ignore_index=True)
@@ -64,16 +78,22 @@ def render_residential(paths: MVPPaths | None = None) -> None:
     b.metric("Successful", len(success))
     c.metric("Failed", len(frame) - len(success))
     st.caption("Annual ideal zone loads are direct EnergyPlus Run Period outputs in joules (J). They are not purchased energy.")
-    if not success.empty:
-        means = success.groupby("city", dropna=False)[["heating_load_j", "cooling_load_j"]].mean()
-        st.bar_chart(means, x_label="City", y_label="Mean annual ideal load (J)")
+    for names, label in (
+        (("heating_load_j", "cooling_load_j"), "Mean V0 ideal zone load (J)"),
+        (("supply_air_heating_j", "supply_air_cooling_j"), "Mean v3.7 supply air load (J)"),
+    ):
+        if set(names) <= set(success):
+            loads = success.dropna(subset=list(names), how="all")
+            if not loads.empty:
+                st.bar_chart(loads.groupby("city", dropna=False)[list(names)].mean(), x_label="City", y_label=label)
 
     page_size = 25
     max_page = max(1, (len(frame) + page_size - 1) // page_size)
     page = st.number_input("Results page", min_value=1, max_value=max_page, value=1, step=1)
     displayed = frame.iloc[(page - 1) * page_size:page * page_size].reset_index(drop=True)
     columns = [name for name in ("simulation_id", "city", "house_id", "wall_id", "attic_r_ip",
-               "orientation_deg", "status", "heating_load_j", "cooling_load_j", "warning_count") if name in displayed]
+               "orientation_deg", "status", "heating_load_j", "cooling_load_j",
+               "supply_air_heating_j", "supply_air_cooling_j", "warning_count") if name in displayed]
     event = st.dataframe(displayed[columns], hide_index=True, on_select="rerun",
                          selection_mode="single-row", key="res_results_table")
     selection = event.selection.rows

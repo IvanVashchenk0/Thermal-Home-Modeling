@@ -12,13 +12,18 @@ WALLS=[f'W{i}' for i in (*range(1,10),11,12,13)]
 
 
 def native_cases(selection,weather_root, *, check=None):
+    return list(iter_native_cases(selection, weather_root, check=check))
+
+
+def iter_native_cases(selection, weather_root, *, check=None):
     selection=Path(selection)
     spec=json.loads((selection.parent/'pilot_spec.json').read_text())
-    if file_digest(selection)!=spec['selected_cases_sha256']:
+    digest = file_digest(selection)
+    if digest!=spec['selected_cases_sha256']:
         raise ValueError('Selection checksum mismatch')
-    if spec['count']==4320 and file_digest(selection)!=PILOT_SHA256:
+    if spec['count']==4320 and digest!=PILOT_SHA256:
         raise ValueError('Original pilot checksum mismatch')
-    cases=[]
+    seen = set()
     with selection.open(newline='') as f:
         for row in csv.DictReader(f):
             if check:
@@ -31,10 +36,12 @@ def native_cases(selection,weather_root, *, check=None):
             case=ResidentialInput(row['city'].lower().replace(' ','_'),Path(weather_root)/_CONFIG['CITIES'][row['city']]['epw'],
                 row['house'],row['wall'],float(row['attic']),float(row['orient']),
                 model_kind='v37',window_id=row['window'],wwr_percent=float(row['wwr']),case_id=row['case_id'],resolved_parameters=row['parameters'])
-            cases.append(case)
-    if len(cases)!=spec['count'] or len({c.case_id for c in cases})!=len(cases):
+            if case.case_id in seen:
+                raise ValueError('Selection count or duplicate identity mismatch')
+            seen.add(case.case_id)
+            yield case
+    if len(seen)!=spec['count']:
         raise ValueError('Selection count or duplicate identity mismatch')
-    return cases
 
 
 def native_count():

@@ -46,3 +46,28 @@ The active model currently has one zone and ideal heating/cooling loads. Geometr
 slab ground temperature, windows, schedules, and gains are provisional. The
 commercial example and generic experiment framework have separate CLI paths and
 schemas; their shared runner/parser infrastructure is retained.
+
+## Residential campaign persistence
+
+Residential manifest version 2 keeps status, execution settings, counts, and
+immutable file checksums in `batch_manifest.json`. The original submission is
+frozen before preparation, with the exact CSV and companion spec for native
+CLI selections. The ordered `case_plan.jsonl` binds each effective
+configuration to its original submission ordinal and input signature.
+`progress.json` is the compact live monitor. Numbered batch records bind the
+case result to its plan with a payload checksum. The individual simulation
+record and raw EnergyPlus artifacts retain their existing paths and semantics.
+
+Verify checks the ordered plan, records, CSV/Parquet, and raw traceability.
+Recovery uses committed records to rebuild the two derived exports. Each
+replacement is atomic. If either export is interrupted, run recovery after
+the writer exits. Resume writes a new batch and finds reusable results through
+the normal integrity checks. An unversioned residential manifest remains
+readable by verification, recovery, and resume.
+
+Native preparation and execution stream the plan, with bounded validation and
+execution work queues. Exports use 4,096-row chunks, and programmatic access to
+the full outcome dataframe loads Parquet only on demand. Compact identity
+sets used to reject duplicates still grow with campaign size. The historical
+V0 model preparation path retains its keyed in-memory models. Full verification
+reads the raw outputs and may take substantial time on a shared filesystem.

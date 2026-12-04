@@ -24,10 +24,14 @@ class Settings:
     outputs: OutputConfig = field(default_factory=OutputConfig)
     checkpoint_interval: float = 300.0
     progress_interval: float = 60.0
+    cache_validation_workers: int = 4
 
     def __post_init__(self) -> None:
         if not self.energyplus_exe.strip():
             raise ConfigurationError("ENERGYPLUS_EXE cannot be empty")
+        if (isinstance(self.cache_validation_workers, bool) or
+                not isinstance(self.cache_validation_workers, int) or self.cache_validation_workers < 1):
+            raise ConfigurationError("THM_CACHE_VALIDATION_WORKERS must be a positive integer")
         try:
             for name, value in (
                 ("THM_TIMEOUT_SECONDS", self.timeout_seconds),
@@ -60,6 +64,7 @@ class Settings:
         executable = setting("ENERGYPLUS_EXE", "energyplus")
         if "/" in executable or "\\" in executable or executable.startswith("~"):
             executable = str(resolve_path(executable, root))
+
         def number(field, name, default):
             try:
                 value = overrides.get(field)
@@ -67,13 +72,25 @@ class Settings:
             except (TypeError, ValueError) as exc:
                 raise ConfigurationError(f"{name} must be a number") from exc
 
+        cache_workers = overrides.get("cache_validation_workers")
+        if cache_workers is None:
+            try:
+                cache_workers = int(values.get("THM_CACHE_VALIDATION_WORKERS", "4"))
+            except (TypeError, ValueError) as exc:
+                raise ConfigurationError("THM_CACHE_VALIDATION_WORKERS must be a positive integer") from exc
+        try:
+            timeout = float(setting("THM_TIMEOUT_SECONDS", "3600"))
+        except ValueError as exc:
+            raise ConfigurationError("THM_TIMEOUT_SECONDS must be a number") from exc
+
         return cls(
             paths=paths,
             baseline_model=resolve_path(setting("THM_BASELINE_MODEL", str(paths.baseline_models / "baseline.epJSON")), root),
             baseline_parameters=resolve_path(setting("THM_BASELINE_PARAMETERS", str(paths.baseline_models / "baseline_parameters.json")), root),
-            energyplus_exe=executable, timeout_seconds=number("timeout_seconds", "THM_TIMEOUT_SECONDS", 3600),
+            energyplus_exe=executable, timeout_seconds=timeout,
             checkpoint_interval=number("checkpoint_interval", "THM_CHECKPOINT_INTERVAL", 300),
             progress_interval=number("progress_interval", "THM_PROGRESS_INTERVAL", 60),
+            cache_validation_workers=cache_workers,
         )
 
     def weather_path(self, weather_file: str | Path) -> Path:
