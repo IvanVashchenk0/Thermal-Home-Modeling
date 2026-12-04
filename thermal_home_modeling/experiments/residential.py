@@ -21,11 +21,13 @@ from thermal_home_modeling.energyplus.result_parser import SQLiteResultParser
 from thermal_home_modeling.energyplus.runner import EnergyPlusRunner
 from thermal_home_modeling.errors import ConfigurationError, ThermalModelingError
 from thermal_home_modeling.experiments.coordinator import coordinate_cases
+from thermal_home_modeling.experiments.residential_progress import CampaignStop, ResidentialProgress
 from thermal_home_modeling.experiments.cpu_resources import cpu_limits
 from thermal_home_modeling.experiments.mvp_batch import BatchOutcome, BatchProgress, worker_limit
 from thermal_home_modeling.experiments.mvp_real import read_warnings
 from thermal_home_modeling.models.residential import ResidentialInput
 from thermal_home_modeling.storage.result_store import export_dataframe
+from thermal_home_modeling.storage.residential_submission import freeze_submission, read_submission, resume_inputs
 from thermal_home_modeling.utilities.files import file_digest, fingerprint, write_json
 from thermal_home_modeling.weather.discovery import discover_weather
 
@@ -97,7 +99,8 @@ def _cached(paths, signature, candidates=None):
     return None
 
 
-def prepare_residential_cases(cases, catalog, mappings, assumptions, installation, paths, *, reuse=True):
+def prepare_residential_cases(cases, catalog, mappings, assumptions, installation, paths, *, reuse=True,
+                              progress=None, check=None, timings=None):
     plans = []
     prepare_start = time.perf_counter()
     from thermal_home_modeling.experiments.residential_design import physical_identity
@@ -106,16 +109,12 @@ def prepare_residential_cases(cases, catalog, mappings, assumptions, installatio
     native_catalog_hash = fingerprint(_CONFIG)
     native_generator_hash = file_digest(Path(__file__).resolve().parents[1]/'energyplus/residential_native.py')
     candidates = {}
-    if reuse:
-        for path in sorted(paths.output.glob("res_*/result.json"), key=lambda p:p.stat().st_mtime_ns, reverse=True):
-            try:
-                row = json.loads(path.read_text())
-                if row.get("success"):
-                    candidates.setdefault(row["input_signature"], []).append(path)
-            except (OSError, ValueError, KeyError):
-                continue
     weather_hashes, identities = {}, set()
     for case in cases:
+        if check:
+            check()
+        if progress:
+            progress.publish()
         if case.model_kind == 'v37':
             from thermal_home_modeling.energyplus.residential_native import _CONFIG
             if not installation.version.startswith('26.2.0'):
@@ -132,7 +131,7 @@ def prepare_residential_cases(cases, catalog, mappings, assumptions, installatio
                 'executable_sha256': executable_hash, 'parser_configuration': 'supply-air-and-zone-total-j-v1'}
             signature = fingerprint(effective)
             plans.append({'case':case, 'model':None, 'effective':effective, 'signature':signature,
-                'cached_result':_cached(paths,signature,candidates.get(signature,[])) if reuse else None,
+                'cached_result':None,
                 'symmetry_180_verified':False})
             continue
         model = generate_residential_model(case, catalog, mappings, assumptions, installation.version)
@@ -156,8 +155,54 @@ def prepare_residential_cases(cases, catalog, mappings, assumptions, installatio
                      "parser_configuration": PARSER_CONFIG, "generator_revision": "residential-v0-1"}
         signature = fingerprint(effective)
         plans.append({"case": case, "model": model, "effective": effective, "signature": signature,
-                      "cached_result": _cached(paths, signature, candidates.get(signature, [])) if reuse else None,
+                      "cached_result": None,
                       "symmetry_180_verified": symmetric_180(model)})
+    if progress:
+        progress.set_total(len(plans))
+    if timings is not None:
+        timings["configuration_preparation_seconds"] = time.perf_counter() - prepare_start
+    if reuse:
+        started = time.perf_counter()
+        if progress:
+            progress.phase("cache_indexing")
+        for path in paths.output.glob("res_*/result.json"):
+            if check:
+                check()
+            try:
+                row = json.loads(path.read_text())
+                if row.get("success"):
+                    candidates.setdefault(row["input_signature"], []).append((path.stat().st_mtime_ns, path))
+            except (OSError, ValueError, KeyError, AttributeError):
+                pass
+            if progress:
+                progress.data["cache_records_scanned"] += 1
+                progress.publish()
+        if timings is not None:
+            timings["cache_indexing_seconds"] = time.perf_counter() - started
+        started = time.perf_counter()
+        if progress:
+            progress.data["cache_validation_total_cases"] = len(plans)
+            progress.phase("cache_validation")
+        for plan in plans:
+            if check:
+                check()
+            matches = sorted(candidates.get(plan["signature"], ()), key=lambda item: (-item[0], str(item[1])))
+            for _, path in matches:
+                if check:
+                    check()
+                hit = _cached(paths, plan["signature"], (path,))
+                if progress:
+                    progress.data["cache_candidates_checked"] += 1
+                    progress.data["accepted_cache_hits" if hit else "rejected_cache_candidates"] += 1
+                    progress.publish()
+                if hit:
+                    plan["cached_result"] = hit
+                    break
+            if progress:
+                progress.data["cache_validation_completed_cases"] += 1
+                progress.publish()
+        if timings is not None:
+            timings["cache_validation_seconds"] = time.perf_counter() - started
     for plan in plans:
         plan['preparation_wall_seconds'] = time.perf_counter()-prepare_start
     return plans
@@ -247,120 +292,182 @@ def residential_index_row(batch_id, result):
 
 def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allow_large=False, on_progress=None,
                           settings=None, installation=None, paths=None, catalog=None, mappings=None, assumptions=None,
-                          parent_batch=None, experiment=None, batch_directory=None):
+                          parent_batch=None, experiment=None, batch_directory=None, selection=None,
+                          weather_root=None, stop=None, expected_signatures=None):
     settings = settings or Settings.from_env()
-    installation = installation or detect_energyplus(settings.energyplus_exe)
     paths = paths or MVPPaths.default()
     catalog = catalog or load_catalog()
     default_mappings, default_assumptions = load_v0_configuration()
     mappings, assumptions = mappings or default_mappings, assumptions or default_assumptions
-    if not cases:
+    if not cases and selection is None:
         raise ConfigurationError("A batch needs at least one valid case")
-    limit = worker_limit(mode, workers, len(cases))
+    stop = stop or CampaignStop()
     start = time.perf_counter()
-    plans = prepare_residential_cases(cases, catalog, mappings, assumptions, installation, paths, reuse=reuse)
-    cases = [p["case"] for p in plans]
-    pending_cases = sum(p["cached_result"] is None for p in plans)
-    limit = worker_limit(mode, workers, max(1, pending_cases))
-    limits = cpu_limits()
-    logger.info("Residential workers: requested=%s limits=%s effective=%s", workers if workers is not None else "auto", limits, limit)
     batch_id = Path(batch_directory).name if batch_directory else "residential_" + uuid4().hex
     directory = Path(batch_directory).resolve() if batch_directory else paths.output / "batches" / batch_id
     directory.mkdir(parents=True, exist_ok=False)
     write_json(directory / "catalog_snapshot.json", catalog)
     write_json(directory / "mapping_snapshot.json", mappings)
-    if any(c.model_kind == 'v37' for c in cases):
+    if selection is not None or any(c.model_kind == "v37" for c in cases):
         from thermal_home_modeling.energyplus.residential_native import _CONFIG
         assumptions = dict(assumptions, v37=_CONFIG)
-    write_json(directory / 'assumptions_snapshot.json', assumptions)
-    states = [{"city": catalog["locations"][p["case"].city_id]["value"]["city"], "orientation_deg": p["case"].orientation_deg,
-               "wall": p["case"].wall_id, "attic": p["case"].attic_r_ip, "status": "Queued", "runtime_seconds": None} for p in plans]
-    manifest = {"batch_id": batch_id, "workflow": "residential_v0", "status": "running", "mode": mode, "max_workers": limit,
-                "requested_workers": workers if workers is not None else "auto", "cpu_limits": limits,
-                "pending_cases_at_start": pending_cases,
-                "parent_batch": parent_batch, "cases": [p["case"].to_dict() for p in plans], "case_states": states,
-                "input_signatures": [p["signature"] for p in plans], "catalog_revision": catalog["workbook_sha256"],
-                "started_at": datetime.now(timezone.utc).isoformat(), "results": []}
+    write_json(directory / "assumptions_snapshot.json", assumptions)
+    source = freeze_submission(directory, cases, selection=selection, weather_root=weather_root)
     if experiment is not None:
         write_json(directory / "experiment.json", experiment)
+    limits = cpu_limits()
+    requested_workers = workers if workers is not None else "auto"
+    manifest = {"batch_id": batch_id, "workflow": "residential_v0", "status": "running", "mode": mode,
+                "max_workers": worker_limit(mode, workers, max(1, source["count"])),
+                "requested_workers": requested_workers, "cpu_limits": limits, "parent_batch": parent_batch,
+                "cases": [], "case_states": [], "input_signatures": [], "results": [],
+                "catalog_revision": catalog["workbook_sha256"], "started_at": datetime.now(timezone.utc).isoformat()}
+    monitor = ResidentialProgress(directory, source["count"], settings.progress_interval, start)
     records = {}
-    checkpoint_seconds = 0.0
-    export_seconds = 0.0
-    last_checkpoint = 0.0
-    last_export_count = 0
+    timings = dict(checkpoint_seconds=0.0, checkpoint_bytes=0, export_seconds=0.0,
+                   batch_record_persistence_seconds=0.0, coordinator_event_seconds=0.0)
+    last_checkpoint = float("-inf")
+
     def checkpoint(force=False):
-        nonlocal last_checkpoint, last_export_count, checkpoint_seconds, export_seconds
-        if not force and time.perf_counter()-last_checkpoint < 2 and len(records)-last_export_count < 25:
+        nonlocal last_checkpoint
+        now = time.perf_counter()
+        if not force and now - last_checkpoint < settings.checkpoint_interval:
             return
-        last_checkpoint, last_export_count = time.perf_counter(), len(records)
-        checkpoint_start = time.perf_counter()
-        manifest["results"] = [records[i] for i in sorted(records)]
-        write_json(directory / "batch_manifest.json", manifest)
-        checkpoint_seconds += time.perf_counter()-checkpoint_start
-        if records and force:
-            export_start = time.perf_counter()
-            frame = pd.DataFrame(manifest["results"])
-            for field in ("heating_load_j", "cooling_load_j", "runtime_seconds", "original_runtime_seconds"):
-                if field in frame:
-                    frame[field] = frame[field].astype("Float64")
+        last_checkpoint = now
+        path = directory / "batch_manifest.json"
+        manifest["results"] = [records[index] for index in sorted(records)]
+        write_json(path, manifest)
+        timings["checkpoint_seconds"] += time.perf_counter() - now
+        timings["checkpoint_bytes"] += path.stat().st_size
+
+    def export():
+        started = time.perf_counter()
+        frame = pd.DataFrame([records[index] for index in sorted(records)])
+        for field in ("heating_load_j", "cooling_load_j", "runtime_seconds", "original_runtime_seconds"):
+            if field in frame:
+                frame[field] = frame[field].astype("Float64")
+        if not frame.empty:
             export_dataframe(frame, directory, stem="batch_results")
-            export_seconds += time.perf_counter()-export_start
-    def progress():
-        status = [s["status"] for s in states]
-        if on_progress:
-            on_progress(BatchProgress(batch_id, len(plans), len(records), status.count("Running"),
-                        status.count("Complete")+status.count("Cached"), status.count("Failed"), status.count("Cached"),
-                        time.perf_counter()-start, [dict(s) for s in states]))
-    def execute(index):
-        return execute_residential_case(plans[index], catalog, assumptions, paths, installation, settings, directory)
-    def event(kind, index, result):
+        timings["export_seconds"] += time.perf_counter() - started
+        return frame
+
+    def details():
+        if on_progress is None:
+            return
+        data = monitor.data
+        on_progress(BatchProgress(batch_id, data["total_configurations"], data["completed_configurations"],
+                    data["active_workers"], data["completed_configurations"] - data["failed_simulations"],
+                    data["failed_simulations"], data["cached_configurations"], time.perf_counter() - start,
+                    [dict(state) for state in manifest["case_states"]]))
+
+    def remember(kind, index, result):
+        started = time.perf_counter()
+        state = manifest["case_states"][index]
         if kind == "started":
-            states[index]["status"] = "Running"
+            state["status"] = "Running"
+            monitor.entered()
         else:
             row = residential_index_row(batch_id, result)
-            records[index] = row
+            persistence = time.perf_counter()
             write_json(directory / "records" / f"{index:08d}.json", row)
-            states[index].update(status=row["status"], runtime_seconds=row["runtime_seconds"])
-            checkpoint()
-        progress()
-    checkpoint()
+            timings["batch_record_persistence_seconds"] += time.perf_counter() - persistence
+            records[index] = row
+            state.update(status=row["status"], runtime_seconds=row["runtime_seconds"])
+            monitor.committed(row)
+        timings["coordinator_event_seconds"] += time.perf_counter() - started
+
+    def tick():
+        stop.check()
+        checkpoint()
+        monitor.publish()
+
+    def event(kind, index, result):
+        remember(kind, index, result)
+        tick()
+        details()
+
+    checkpoint(force=True)
+    monitor.publish(force=True)
     try:
-        progress()
-        coordinate_cases(plans, execute, limit, event, progress)
-    except BaseException as exc:
-        manifest.update(status="interrupted", interruption=f"{type(exc).__name__}: {exc}")
+        stop.check()
+        installation = installation or detect_energyplus(settings.energyplus_exe)
+        if selection is not None:
+            cases = read_submission(directory, source, check=stop.check)
+        plans = prepare_residential_cases(cases, catalog, mappings, assumptions, installation, paths,
+                                          reuse=reuse, progress=monitor, check=stop.check, timings=timings)
+        if not plans:
+            raise ConfigurationError("A batch needs at least one valid case")
+        if expected_signatures is not None and expected_signatures != [p["signature"] for p in plans]:
+            raise ConfigurationError("Effective inputs changed after submission (engine, weather or generator); create a new reviewed experiment")
+        pending = sum(plan["cached_result"] is None for plan in plans)
+        limit = worker_limit(mode, workers, max(1, pending))
+        manifest.update(max_workers=limit, pending_cases_at_start=pending, cases=[p["case"].to_dict() for p in plans],
+                        input_signatures=[p["signature"] for p in plans],
+                        case_states=[{"city": catalog["locations"][p["case"].city_id]["value"]["city"],
+                                      "orientation_deg": p["case"].orientation_deg, "wall": p["case"].wall_id,
+                                      "attic": p["case"].attic_r_ip, "status": "Queued", "runtime_seconds": None}
+                                     for p in plans])
         checkpoint(force=True)
+        monitor.phase("executing")
+        details()
+        stop.check()
+
+        def execute(index):
+            return execute_residential_case(plans[index], catalog, assumptions, paths, installation, settings, directory)
+
+        coordinate_cases(plans, execute, limit, event, tick, on_drain=remember)
+        stop.check()
+    except BaseException as exc:
+        phase = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+        manifest.update(status=phase, interruption=f"{type(exc).__name__}: {exc}")
+        try:
+            checkpoint(force=True)
+            monitor.phase(phase)
+            export()
+        except Exception:
+            logger.exception("Could not finalize %s; individual records remain available", batch_id)
         raise
+
+    monitor.phase("finalizing")
+    try:
+        frame = export()
+        stop.check()
+    except BaseException as exc:
+        phase = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
+        manifest.update(status=phase, interruption=f"{type(exc).__name__}: {exc}")
+        checkpoint(force=True)
+        monitor.phase(phase)
+        raise
+    data = monitor.data
+    manifest["status"] = "complete_with_failures" if data["failed_simulations"] else "complete"
     checkpoint(force=True)
-    frame = pd.read_parquet(directory / "batch_results.parquet")
-    summary = {"batch_id": batch_id, "mode": mode, "max_workers": limit,
-               "requested_workers": workers if workers is not None else "auto", "cpu_limits": limits,
-               "pending_cases_at_start": pending_cases,
-               "total_cases": len(cases),
-               "succeeded": int(frame.success.sum()), "failed": int((~frame.success).sum()), "cached_cases": int(frame.cached.sum()),
-               "newly_executed_cases": int(frame.runtime_seconds.notna().sum()), "wall_clock_seconds": time.perf_counter()-start,
-               "catalog_revision": catalog["workbook_sha256"], "research_validated": False}
-    manifest["status"] = "complete" if not summary["failed"] else "complete_with_failures"
-    checkpoint(force=True)
-    elapsed = time.perf_counter()-start
+    monitor.phase(manifest["status"])
+    elapsed = time.perf_counter() - start
     runtimes = frame.runtime_seconds.dropna().tolist()
-    new_successes = int((frame.success & ~frame.cached).sum())
-    summary.update(wall_clock_seconds=elapsed, sum_energyplus_runtime_seconds=sum(runtimes),
-                   mean_energyplus_runtime_seconds=statistics.mean(runtimes) if runtimes else None,
-                   median_energyplus_runtime_seconds=statistics.median(runtimes) if runtimes else None,
-                   new_successful_simulations_per_minute=60*new_successes/elapsed if elapsed else 0,
-                   completed_configurations_per_minute=60*len(frame)/elapsed if elapsed else 0,
-                   case_set_signature=fingerprint(sorted(frame.input_signature.tolist())),
-                   benchmark_eligible=not summary["failed"] and not summary["cached_cases"] and len(runtimes)==len(frame),
-                   csv_path=str(directory / "batch_results.csv"), parquet_path=str(directory / "batch_results.parquet"))
-    summary['preparation_wall_seconds'] = plans[0].get('preparation_wall_seconds',0)
-    summary['checkpoint_seconds'] = checkpoint_seconds
-    summary['export_seconds'] = export_seconds
-    summary['stage_timings_worker_seconds'] = {}
+    summary = {"batch_id": batch_id, "mode": mode, "max_workers": limit, "requested_workers": requested_workers,
+               "cpu_limits": limits, "pending_cases_at_start": pending, "total_cases": len(plans),
+               "succeeded": len(frame) - data["failed_simulations"], "failed": data["failed_simulations"],
+               "cached_cases": data["cached_configurations"], "newly_executed_cases": len(runtimes),
+               "wall_clock_seconds": elapsed, "catalog_revision": catalog["workbook_sha256"],
+               "research_validated": False, "sum_energyplus_runtime_seconds": sum(runtimes),
+               "mean_energyplus_runtime_seconds": statistics.mean(runtimes) if runtimes else None,
+               "median_energyplus_runtime_seconds": statistics.median(runtimes) if runtimes else None,
+               "new_successful_simulations_per_minute": 60 * data["new_successful_simulations"] / elapsed,
+               "completed_configurations_per_minute": 60 * len(frame) / elapsed,
+               "case_set_signature": fingerprint(sorted(frame.input_signature.tolist())),
+               "benchmark_eligible": not data["failed_simulations"] and not data["cached_configurations"]
+                                     and len(runtimes) == len(frame),
+               "csv_path": str(directory / "batch_results.csv"), "parquet_path": str(directory / "batch_results.parquet"),
+               "preparation_wall_seconds": plans[0].get("preparation_wall_seconds", 0),
+               "progress_seconds": monitor.seconds, "progress_bytes": monitor.bytes,
+               "checkpoint_interval": settings.checkpoint_interval, "progress_interval": settings.progress_interval,
+               **timings}
+    stage_totals = {}
     for row in records.values():
-        for key,value in json.loads(row.get('stage_timings_json','{}')).items():
-            if value is not None and not row['cached']:
-                summary['stage_timings_worker_seconds'][key] = summary['stage_timings_worker_seconds'].get(key,0)+value
+        for key, value in json.loads(row.get("stage_timings_json", "{}")).items():
+            if value is not None and not row["cached"]:
+                stage_totals[key] = stage_totals.get(key, 0) + value
+    summary["stage_timings_worker_seconds"] = stage_totals
     write_json(directory / "batch_summary.json", summary)
     return BatchOutcome(batch_id, directory, frame, summary)
 
@@ -370,8 +477,8 @@ def resume_residential_batch(directory, **kwargs):
     directory = Path(directory)
     manifest = json.loads((directory / "batch_manifest.json").read_text())
     if manifest.get("workflow") != "residential_v0":
-        raise ConfigurationError("Resume requires a residential V0 batch")
-    cases = [ResidentialInput(**{**row, "weather_file": Path(row["weather_file"])}) for row in manifest["cases"]]
+        raise ConfigurationError("Resume requires a residential batch")
+    cases = resume_inputs(directory, manifest)
     return run_residential_batch(cases, catalog=json.loads((directory / "catalog_snapshot.json").read_text()),
         mappings=json.loads((directory / "mapping_snapshot.json").read_text()),
         assumptions=json.loads((directory / "assumptions_snapshot.json").read_text()), parent_batch=manifest["batch_id"],

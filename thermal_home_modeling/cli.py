@@ -3,9 +3,8 @@
 import argparse
 import json
 import logging
-import os
 from pathlib import Path
-import signal
+from contextlib import ExitStack
 
 from thermal_home_modeling.config.experiment_config import phoenix_example, small_parameter_space
 from thermal_home_modeling.config.settings import Settings
@@ -71,16 +70,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--workers", type=_worker_request, default=4, help="Positive worker limit or auto; capped by allocated CPUs")
     parser.add_argument("--allow-large-batch", action="store_true", help="Explicitly allow more than 20 configurations")
     parser.add_argument("--compare-batch", type=Path, help="Previous batch_summary.json for an equivalent uncached sequential/parallel timing comparison")
+    parser.add_argument("--checkpoint-interval", type=float, help="Seconds between residential manifest checkpoints")
+    parser.add_argument("--progress-interval", type=float, help="Seconds between residential progress updates")
     args = parser.parse_args(argv)
     args.rerun = args.rerun or args.fresh
     configure_logging()
-    if os.environ.get("SLURM_JOB_ID") and args.mode in ("residential", "residential-batch"):
-        def interrupt_job(signum, _frame):
-            raise KeyboardInterrupt(f"Slurm signal {signum}")
-        signal.signal(signal.SIGTERM, interrupt_job)
-        signal.signal(signal.SIGUSR1, interrupt_job)
+    context = ExitStack()
     try:
-        settings = Settings.from_env(args.root)
+        settings = Settings.from_env(args.root, checkpoint_interval=args.checkpoint_interval,
+                                     progress_interval=args.progress_interval)
         if args.mode in ("residential-verify", "residential-recover"):
             from thermal_home_modeling.storage.residential_integrity import verify_batch, recover_exports
             if args.batch is None:
@@ -109,18 +107,27 @@ def main(argv: list[str] | None = None) -> int:
                 run_residential_batch, resume_residential_batch, prepare_residential_cases, compare_residential_timing)
             from thermal_home_modeling.experiments.residential_design import default_design, design_from_spec
             from thermal_home_modeling.experiments.campaign_jobs import submit_campaign, submit_resume, retry_job, job_status
+            from thermal_home_modeling.experiments.residential_progress import CampaignStop
             from thermal_home_modeling.utilities.files import write_json
+            stop = context.enter_context(CampaignStop())
             if args.model_kind == 'v37' and not args.resume_batch:
                 from thermal_home_modeling.experiments.residential_native_design import native_cases,native_count
                 if args.dry_run:
-                    print(json.dumps({'available_configurations': native_count(), 'model_kind':'v37', 'city_count':6, 'attics_per_city':4}))
+                    report = dict(available_configurations=native_count(), model_kind="v37", city_count=6, attics_per_city=4)
+                    if args.selection:
+                        if not args.weather_root:
+                            raise ValueError("--selection requires --weather-root")
+                        report["selected_configurations"] = len(native_cases(args.selection, args.weather_root, check=stop.check))
+                    print(json.dumps(report))
                     return 0
                 if not args.selection or not args.weather_root:
                     raise ValueError('v37 requires --selection CSV and --weather-root')
-                cases = native_cases(args.selection,args.weather_root)
-                outcome = run_residential_batch(cases,workers=args.workers,reuse=not args.fresh,
-                    settings=settings,installation=detect_energyplus(settings.energyplus_exe),
-                    experiment={'selection_sha256': __import__('thermal_home_modeling.utilities.files',fromlist=['file_digest']).file_digest(args.selection)})
+                outcome = run_residential_batch(None, workers=args.workers, reuse=not args.rerun, settings=settings,
+                    mode=args.execution_mode or ("sequential" if args.workers == 1 else "parallel"),
+                    selection=args.selection, weather_root=args.weather_root, stop=stop)
+                if args.compare_batch:
+                    comparison = compare_residential_timing(json.loads(args.compare_batch.read_text()), outcome.summary)
+                    write_json(outcome.directory / "timing_comparison.json", comparison)
                 print(json.dumps(outcome.summary,indent=2))
                 return 0 if not outcome.summary['failed'] else 1
             if args.job_status:
@@ -151,7 +158,7 @@ def main(argv: list[str] | None = None) -> int:
                     job = submit_resume(args.resume_batch, **options)
                     logger.info("Persistent job: %s", job)
                     return 0
-                outcome = resume_residential_batch(args.resume_batch, **options)
+                outcome = resume_residential_batch(args.resume_batch, stop=stop, **options)
             else:
                 mappings, assumptions = load_v0_configuration()
                 catalog = load_catalog()
@@ -186,15 +193,17 @@ def main(argv: list[str] | None = None) -> int:
                     experiment = {"specification": design.spec, "design": design.summary()}
                     logger.info("Experiment: %s", json.dumps(design.summary(), indent=2))
                     if args.save_config: write_json(args.save_config, design.spec)
-                plans = prepare_residential_cases(cases, catalog, mappings, assumptions, installation, MVPPaths.default(), reuse=options["reuse"])
-                cached = sum(p["cached_result"] is not None for p in plans)
-                logger.info("Exact preflight: %s configurations; %s new; %s cached", len(plans), len(plans)-cached, cached)
-                if args.dry_run: return 0
+                if args.dry_run:
+                    plans = prepare_residential_cases(cases, catalog, mappings, assumptions, installation, MVPPaths.default(),
+                                                      reuse=options["reuse"], check=stop.check)
+                    cached = sum(p["cached_result"] is not None for p in plans)
+                    logger.info("Exact preflight: %s configurations; %s new; %s cached", len(plans), len(plans)-cached, cached)
+                    return 0
                 if args.background:
                     job = submit_campaign(cases, experiment=experiment, **options)
                     logger.info("Persistent job: %s (browser/terminal may close)", job)
                     return 0
-                outcome = run_residential_batch(cases, experiment=experiment, **options)
+                outcome = run_residential_batch(cases, experiment=experiment, stop=stop, **options)
             if args.compare_batch:
                 comparison = compare_residential_timing(json.loads(args.compare_batch.read_text()), outcome.summary)
                 write_json(outcome.directory / "timing_comparison.json", comparison)
@@ -250,3 +259,5 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         logger.warning("Interrupted; completed simulation checkpoints are preserved")
         return 130
+    finally:
+        context.close()

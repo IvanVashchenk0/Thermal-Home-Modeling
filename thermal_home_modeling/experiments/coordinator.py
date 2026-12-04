@@ -3,7 +3,7 @@ from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, Queue
 
 
-def coordinate_cases(cases, execute, max_workers, on_event, on_tick):
+def coordinate_cases(cases, execute, max_workers, on_event, on_tick, *, on_drain=None):
     """Worker entry/exit events; all callbacks run on the caller thread.
 
     Submit only a bounded number of jobs. On interruption, queued futures are
@@ -41,3 +41,6 @@ def coordinate_cases(cases, execute, max_workers, on_event, on_tick):
                     next_index += 1
     finally:
         executor.shutdown(wait=True, cancel_futures=True)
+        if on_drain is not None:
+            while not events.empty():
+                on_drain(*events.get_nowait())

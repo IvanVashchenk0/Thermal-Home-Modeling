@@ -11,7 +11,7 @@ PILOT_SHA256='deb3a594ef8ed3820e4020c5b73771c3a606990f1633e533ce67b7efb9820950'
 WALLS=[f'W{i}' for i in (*range(1,10),11,12,13)]
 
 
-def native_cases(selection,weather_root):
+def native_cases(selection,weather_root, *, check=None):
     selection=Path(selection)
     spec=json.loads((selection.parent/'pilot_spec.json').read_text())
     if file_digest(selection)!=spec['selected_cases_sha256']:
@@ -21,6 +21,8 @@ def native_cases(selection,weather_root):
     cases=[]
     with selection.open(newline='') as f:
         for row in csv.DictReader(f):
+            if check:
+                check()
             if row['study']!='main':
                 raise ValueError('Native residential selection currently requires main-study rows')
             identity_row = {k: int(row[k]) if k in ('wwr','orient','attic','project') else row[k] for k in ('study','city','house','wall','window','wwr','orient','attic','project','state')}

@@ -25,10 +25,11 @@ def atomic_destination(destination: Path) -> Iterator[Path]:
         temporary.unlink(missing_ok=True)
 
 
-def write_json(path: Path, payload: Any) -> None:
+def write_json(path: Path, payload: Any, *, compact: bool = False) -> None:
     """Persist JSON atomically; NaN and infinity are never valid records."""
     with atomic_destination(path) as temporary:
-        temporary.write_text(json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n", encoding="utf-8")
+        formatting = {"separators": (",", ":")} if compact else {"indent": 2}
+        temporary.write_text(json.dumps(payload, sort_keys=True, allow_nan=False, **formatting) + "\n", encoding="utf-8")
 
 
 def fingerprint(payload: Any) -> str:
