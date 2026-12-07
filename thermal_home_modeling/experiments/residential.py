@@ -34,11 +34,12 @@ from thermal_home_modeling.storage.residential_campaign import (
     MANIFEST_VERSION, check_artifacts, export_records, iter_plan, read_manifest, write_plan, write_record,
 )
 from thermal_home_modeling.storage.residential_compact import (
-    durable_directory, prune_compact_artifacts, retention_policy, validate_compact_result, write_compact_result,
+    RESULT_NAMES, durable_directory, prune_compact_artifacts, retention_policy, validate_compact_result,
+    write_compact_result,
 )
 from thermal_home_modeling.storage.residential_quota import QuotaMonitor, QuotaPause
 from thermal_home_modeling.storage.residential_submission import freeze_submission, iter_submission, resume_inputs
-from thermal_home_modeling.utilities.files import file_digest, fingerprint, sync_directory, write_json
+from thermal_home_modeling.utilities.files import file_digest, fingerprint, read_json, sync_directory, write_json
 from thermal_home_modeling.weather.discovery import discover_weather
 
 logger = logging.getLogger(__name__)
@@ -91,9 +92,13 @@ def _cached(paths, signature, candidates=None, *, timings=None, retention="full"
             if timings is not None:
                 timings["cache_checksum_seconds"] = timings.get("cache_checksum_seconds", 0) + time.perf_counter() - started
 
-    for path in (candidates if candidates is not None else sorted(paths.output.glob("res_*/result.json"), key=lambda p: p.stat().st_mtime_ns, reverse=True)):
+    if candidates is None:
+        names = RESULT_NAMES if retention == "compact" else ("result.json",)
+        candidates = sorted((path for name in names for path in paths.output.glob(f"res_*/{name}")),
+                            key=lambda path: path.stat().st_mtime_ns, reverse=True)
+    for path in candidates:
         try:
-            result = json.loads(path.read_text())
+            result = read_json(path)
             if not result["success"] or result["input_signature"] != signature:
                 continue
             if retention == "compact":
@@ -181,7 +186,7 @@ def _plan_cases(cases, catalog, mappings, assumptions, installation, identity, w
                    symmetry_180_verified=symmetric_180(model), submitted_index=submitted_index)
 
 
-def _cache_index(paths, signatures, *, tick=None, monitor=None):
+def _cache_index(paths, signatures, *, tick=None, monitor=None, retention="full"):
     candidates = {}
     if not paths.output.is_dir():
         return candidates
@@ -191,9 +196,16 @@ def _cache_index(paths, signatures, *, tick=None, monitor=None):
                 tick()
             if not entry.name.startswith("res_"):
                 continue
-            path = Path(entry.path) / "result.json"
+            directory = Path(entry.path)
+            path = directory / ("result.json.gz" if retention == "compact" else "result.json")
             try:
-                row = json.loads(path.read_text())
+                try:
+                    row = read_json(path)
+                except FileNotFoundError:
+                    if retention != "compact":
+                        raise
+                    path = directory / "result.json"
+                    row = read_json(path)
                 signature = row.get("input_signature")
                 if row.get("success") and signature in signatures:
                     candidates.setdefault(signature, []).append((path.stat().st_mtime_ns, path))
@@ -306,11 +318,12 @@ def execute_residential_case(plan, catalog, assumptions, paths, installation, se
     generated = paths.input / "generated" / simulation_id / ("model.idf" if native else "model.epJSON")
     directory = paths.output / simulation_id
     raw = directory / "energyplus"
+    result_path = directory / ("result.json.gz" if retention == "compact" else "result.json")
     result = {"simulation_id": simulation_id, "input_signature": plan["signature"], "success": False, "cached": False,
               "data_source": "real_energyplus_residential_native_v37" if native else "real_energyplus_residential_v0", "inputs": case.to_dict(),
               "city": catalog["locations"][case.city_id]["value"]["city"],
               "climate_zone": catalog["locations"][case.city_id]["value"]["climate_zone"],
-              "generated_input": str(generated), "output_directory": str(raw), "result_path": str(directory / "result.json"),
+              "generated_input": str(generated), "output_directory": str(raw), "result_path": str(result_path),
               "catalog_revision": catalog["workbook_sha256"], "campaign_snapshot": str(campaign_directory / "catalog_snapshot.json"),
               "energyplus_version": installation.version, "outputs": {}, "warnings": [], "error_type": None, "error_message": None,
               "return_code": None, "energyplus_runtime_seconds": None, "started_at": datetime.now(timezone.utc).isoformat()}
@@ -361,9 +374,9 @@ def execute_residential_case(plan, catalog, assumptions, paths, installation, se
             result.update(compact_record_version=1, effective_inputs=plan["effective"])
             directory.mkdir(parents=True, exist_ok=True)
             sync_directory(directory.parent)
-            write_compact_result(directory / "result.json", result)
+            write_compact_result(result_path, result)
         else:
-            write_json(directory / "result.json", result)
+            write_json(result_path, result)
         result["stage_timings"]["simulation_record_persistence_seconds"] = time.perf_counter() - persistence
     return result
 
@@ -514,7 +527,7 @@ def _run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, all
     def persist(index, result):
         row = residential_index_row(batch_id, result)
         persistence = time.perf_counter()
-        write_record(directory, index, row, durable=compact)
+        write_record(directory, index, row, durable=compact, compress=compact)
         return row, time.perf_counter() - persistence
 
     def persist_compact(index, result):
@@ -609,7 +622,7 @@ def _run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, all
             for plan in iter_plan(directory, manifest):
                 tick()
                 signatures.add(plan["input_signature"])
-            candidates = _cache_index(paths, signatures, tick=tick, monitor=monitor)
+            candidates = _cache_index(paths, signatures, tick=tick, monitor=monitor, retention=retention)
             del signatures
             timings["cache_indexing_seconds"] = time.perf_counter() - stage
             monitor.data["cache_validation_total_cases"] = count

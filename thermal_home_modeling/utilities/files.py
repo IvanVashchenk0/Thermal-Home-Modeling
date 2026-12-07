@@ -1,12 +1,14 @@
 """Atomic local writes for checkpoints and generated inputs."""
 
 from contextlib import contextmanager
+import gzip
 import hashlib
 import json
 import os
 from pathlib import Path
 import tempfile
 from typing import Any, Iterator
+import zlib
 
 
 @contextmanager
@@ -57,7 +59,21 @@ def write_json(path: Path, payload: Any, *, compact: bool = False, sort_keys: bo
     """Persist JSON atomically; NaN and infinity are never valid records."""
     with atomic_destination(path, durable=durable) as temporary:
         formatting = {"separators": (",", ":")} if compact else {"indent": 2}
-        temporary.write_text(json.dumps(payload, sort_keys=sort_keys, allow_nan=False, **formatting) + "\n", encoding="utf-8")
+        content = json.dumps(payload, sort_keys=sort_keys, allow_nan=False, **formatting) + "\n"
+        if path.suffix == ".gz":
+            temporary.write_bytes(gzip.compress(content.encode("utf-8"), compresslevel=6, mtime=0))
+        else:
+            temporary.write_text(content, encoding="utf-8")
+
+
+def read_json(path: Path) -> Any:
+    """Read plain JSON or a gzip-compressed JSON record."""
+    if path.suffix != ".gz":
+        return json.loads(path.read_text(encoding="utf-8"))
+    try:
+        return json.loads(gzip.decompress(path.read_bytes()))
+    except (EOFError, gzip.BadGzipFile, zlib.error) as exc:
+        raise ValueError(f"Invalid gzip record: {path}") from exc
 
 
 def fingerprint(payload: Any) -> str:

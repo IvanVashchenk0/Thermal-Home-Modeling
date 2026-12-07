@@ -7,6 +7,7 @@ import pandas as pd
 import streamlit as st
 
 from thermal_home_modeling.config.mvp_config import MVPPaths
+from thermal_home_modeling.utilities.files import read_json
 
 FIELDS = {
     "city": "City", "house_id": "House", "wall_id": "Wall",
@@ -103,7 +104,7 @@ def render_residential(paths: MVPPaths | None = None) -> None:
         st.warning(f"Saved run record is missing: {result_path}")
         return
     try:
-        result = json.loads(result_path.read_text())
+        result = read_json(result_path)
     except (OSError, ValueError) as exc:
         st.error(f"Could not read the saved run record: {exc}")
         return

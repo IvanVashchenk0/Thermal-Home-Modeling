@@ -239,140 +239,73 @@ export PYTHONPATH="$PWD"
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 export THM_PYTHON="$PWD/.venv/bin/python"
-export THM_ORIGINAL_SELECTION="$HOME/thm-data/selections/v37-10percent-20261204-093725/selected_cases.csv"
-export THM_RUN_ROOT="$HOME/thm-data/v37-remaining-$(date -u +%Y%m%dT%H%M%SZ)"
+export THM_RUN_ROOT="${THM_RUN_ROOT:?Set the existing campaign root containing selections and trial-selection}"
 export THM_CHECKPOINT_INTERVAL=300 THM_PROGRESS_INTERVAL=60
 export THM_QUOTA_FILESYSTEM=fs7700
-export ENERGYPLUS_EXE THM_WEATHER_ROOT THM_ORIGINAL_BATCH THM_QUOTA_FILESYSTEM
+export ENERGYPLUS_EXE THM_WEATHER_ROOT THM_ORIGINAL_BATCH
 export THM_TALON_PARTITION="${THM_TALON_PARTITION:-talon}"
 mkdir -p "$THM_RUN_ROOT/logs"
 "$ENERGYPLUS_EXE" --version
-test -r "$THM_ORIGINAL_BATCH/batch_manifest.json"
 /usr/lpp/mmfs/bin/mmlsquota -u "$USER" "$THM_QUOTA_FILESYSTEM"
-df -P "$THM_RUN_ROOT"
-df -i "$THM_RUN_ROOT"
-printf '%s  %s\n' \
-  '29fa4b6a2be210fbec9d078de07d0a426c3e16458d77c291387d1e95d7fb23b8' \
-  "$THM_ORIGINAL_SELECTION" | sha256sum -c -
-srun --partition="$THM_TALON_PARTITION" --ntasks=1 --cpus-per-task=4 --mem=8G --time=00:20:00 \
-  "$THM_PYTHON" -m pytest -q
-srun --partition="$THM_TALON_PARTITION" --ntasks=1 --cpus-per-task=2 --mem=8G --time=00:20:00 \
-  "$THM_PYTHON" main.py residential-complement --selection "$THM_ORIGINAL_SELECTION" --shards 2 \
-  --destination "$THM_RUN_ROOT/selections"
-srun --partition="$THM_TALON_PARTITION" --ntasks=1 --cpus-per-task=2 --mem=8G --time=00:10:00 \
-  "$THM_PYTHON" scripts/validate_v37_retention.py prepare --count 720 --destination "$THM_RUN_ROOT/trial-selection"
 ```
 
-Check `selections/complement.json` for 414,720 matrix cases, 41,472 original
-cases, 373,248 remaining cases, zero overlap, complete coverage, and 186,624
-cases per shard. Run this native dry run from a compute node for each shard.
-It reads the frozen selection and confirms the quota row also works on a
-compute node.
+### One 720-case gzip validation against job 322929
 
-```bash
-for shard in shard-001 shard-002; do
-  srun --partition="$THM_TALON_PARTITION" --ntasks=1 --cpus-per-task=1 --mem=4G --time=00:10:00 \
-    "$THM_PYTHON" main.py residential-batch --model-kind v37 --retention compact --fresh --dry-run \
-    --selection "$THM_RUN_ROOT/selections/$shard/selected_cases.csv" --weather-root "$THM_WEATHER_ROOT" \
-    --quota-filesystem "$THM_QUOTA_FILESYSTEM" --quota-stop-bytes 167000000000
-done
-```
-
-### Paired storage and throughput preflight
-
-Two workstation trials ran the same 72 cases per policy with eight workers
-and reversed the run order. Annual outputs and model hashes matched exactly.
-Allocated storage averaged 1.19 MB per full-retention case and 19.7 KB per
-compact case, excluding fixed batch snapshots. The resulting campaign
-projection is about 20.8 GB including overhead and reserves. Compact local
-concurrency was 96.4–96.6%. Steady-state throughput ranged from 121–123/minute
-for compact and 124–130/minute for full on that workstation. Use the Talon
-tests to qualify performance and quota behavior on the target filesystem.
-
-Run one full-retention trial, then run the two compact trials concurrently to
-sample shared-filesystem load. These trials use the same 720 cases and
-36 CPUs per job. Use fresh roots for every trial. Capture steady-state rates
-at ten-second intervals and allow Slurm accounting to settle before comparing.
-
-```bash
-submit_trial() {
-  local policy="$1" name="$2" submitted
-  submitted=$(THM_INPUT_ROOT="$THM_RUN_ROOT/$name/input" THM_OUTPUT_ROOT="$THM_RUN_ROOT/$name/output" \
-    sbatch --parsable --export=ALL --partition="$THM_TALON_PARTITION" --cpus-per-task=36 --mem=64G \
-      --time=00:30:00 --job-name="$name" --output="$THM_RUN_ROOT/logs/%x-%j.out" \
-      --error="$THM_RUN_ROOT/logs/%x-%j.err" scripts/talon_residential.sbatch \
-      --model-kind v37 --retention "$policy" --fresh --progress-interval 10 \
-      --quota-filesystem "$THM_QUOTA_FILESYSTEM" --quota-stop-bytes 167000000000 \
-      --selection "$THM_RUN_ROOT/trial-selection/selected_cases.csv" --weather-root "$THM_WEATHER_ROOT") || return
-  printf '%s\n' "${submitted%%;*}"
-}
-
-THM_FULL_JOB=$(submit_trial full v37-full-trial)
-squeue -j "$THM_FULL_JOB"
-```
-
-Once the full trial completes, submit the paired compact trials.
-
-```bash
-THM_COMPACT_JOB_1=$(submit_trial compact v37-compact-trial-1)
-THM_COMPACT_JOB_2=$(submit_trial compact v37-compact-trial-2)
-squeue -j "$THM_COMPACT_JOB_1,$THM_COMPACT_JOB_2"
-```
-
-After both finish, run the comparison for each compact node. It verifies both
-exports, requires identical annual J and kWh values, signatures and model
-hashes, measures allocated bytes and paths, and reads Slurm CPU accounting.
-Check that the compact job execution intervals overlapped.
-The projection includes both jobs' fixed overhead, frozen selections, logs,
-final consolidation, a 1% diagnostic allowance, 20% projection overhead,
-and a drain reserve. The preflight needs at least three steady-state samples
-and requires **390 simulations/minute or higher**, **at least 95% of the
-paired full-retention steady-state rate**, **90% CPU efficiency**, **95%
-effective EnergyPlus concurrency**, and **zero failures** per compact node.
-Review whole-job throughput against the 403/minute reference as well. If
-rate measurements are inconclusive, repeat with a longer matched trial
-such as 3,600 cases under fresh trial roots.
+Set `THM_FULL_TRIAL_BATCH` to the saved full-retention batch directory from
+job **322929**. Use the same executable and absolute weather path as that job.
+The commands use the existing 720-case selection under `trial-selection`
+and the two existing production CSVs under `selections`.
+New compact runs save individual results and indexed records as `.json.gz`.
+Existing compact `.json` checkpoints remain usable for resume and verification.
 
 ```bash
 set -o pipefail
-sacct -j "$THM_COMPACT_JOB_1,$THM_COMPACT_JOB_2" --format=JobID,State,Start,End,ElapsedRaw,AllocCPUS,TotalCPU,CPUTimeRAW
-THM_FULL_TRIAL_BATCH=$(find "$THM_RUN_ROOT/v37-full-trial/output/batches" -mindepth 1 -maxdepth 1 -type d -print -quit)
-compare_trial() {
-  local name="$1" job="$2" batch
-  batch=$(find "$THM_RUN_ROOT/$name/output/batches" -mindepth 1 -maxdepth 1 -type d -print -quit)
-  srun --partition="$THM_TALON_PARTITION" --ntasks=1 --cpus-per-task=2 --mem=8G --time=00:20:00 \
-    "$THM_PYTHON" scripts/validate_v37_retention.py compare \
-    --full-batch "$THM_FULL_TRIAL_BATCH" --full-root "$THM_RUN_ROOT/v37-full-trial" \
-    --full-job "$THM_FULL_JOB" --full-log "$THM_RUN_ROOT/logs/v37-full-trial-$THM_FULL_JOB.err" \
-    --compact-batch "$batch" --compact-root "$THM_RUN_ROOT/$name" \
-    --compact-job "$job" --compact-log "$THM_RUN_ROOT/logs/$name-$job.err" \
-    | tee "$THM_RUN_ROOT/$name-report.json"
-}
-compare_trial v37-compact-trial-1 "$THM_COMPACT_JOB_1"
-compare_trial v37-compact-trial-2 "$THM_COMPACT_JOB_2"
+: "${THM_FULL_TRIAL_BATCH:?Set the saved batch directory from Slurm job 322929}"
+THM_FULL_TRIAL_ROOT="${THM_FULL_TRIAL_ROOT:-$(dirname "$(dirname "$(dirname "$THM_FULL_TRIAL_BATCH")")")}"
+THM_GZIP_TRIAL="$(mktemp -d "$THM_RUN_ROOT/gzip-trial.XXXXXX")"
+THM_GZIP_JOB=$(THM_INPUT_ROOT="$THM_GZIP_TRIAL/input" THM_OUTPUT_ROOT="$THM_GZIP_TRIAL/output" \
+  sbatch --wait --parsable --export=ALL --partition="$THM_TALON_PARTITION" --cpus-per-task=36 --mem=64G \
+    --time=00:15:00 --job-name=v37-gzip-trial --output="$THM_GZIP_TRIAL/slurm-%j.out" \
+    --error="$THM_GZIP_TRIAL/slurm-%j.err" scripts/talon_residential.sbatch \
+    --model-kind v37 --retention compact --fresh \
+    --selection "$THM_RUN_ROOT/trial-selection/selected_cases.csv" --weather-root "$THM_WEATHER_ROOT" \
+    --quota-filesystem "$THM_QUOTA_FILESYSTEM" --quota-stop-bytes 167000000000)
+printf 'Compact validation job %s\n' "$THM_GZIP_JOB"
+THM_GZIP_BATCH=$(find "$THM_GZIP_TRIAL/output/batches" -mindepth 1 -maxdepth 1 -type d -print -quit)
+srun --partition="$THM_TALON_PARTITION" --ntasks=1 --cpus-per-task=2 --mem=8G --time=00:15:00 \
+  "$THM_PYTHON" scripts/validate_v37_retention.py compare \
+  --full-batch "$THM_FULL_TRIAL_BATCH" --full-root "$THM_FULL_TRIAL_ROOT" \
+  --compact-batch "$THM_GZIP_BATCH" --compact-root "$THM_GZIP_TRIAL" \
+  | tee "$THM_GZIP_TRIAL/report.json"
 ```
 
-Both reports must pass. Use the lower computed quota threshold and the higher
-storage projection. Recheck actual quota usage after the preflights and confirm
-that the latest usage plus the projection fits below 170 GB. Compare
-`projected_paths` with available quota inodes or `df -i` when there is no inode
-quota.
+The comparison verifies both batches and checks exact parity for configurations,
+input signatures, model hashes, and annual J and kWh values. It reports actual
+GPFS allocated bytes for each run tree and for the individual and indexed JSON
+records. The compact projection includes exports, consolidation, diagnostics,
+overhead, and the quota drain reserve.
+
+Run the following storage gate after the comparison succeeds. Both production
+shards can be submitted immediately once it reports a quota threshold.
 
 ```bash
 unset THM_QUOTA_STOP_BYTES
-THM_QUOTA_STOP_BYTES=$("$THM_PYTHON" - "$THM_RUN_ROOT" "$THM_QUOTA_FILESYSTEM" <<'PY'
+THM_QUOTA_STOP_BYTES=$("$THM_PYTHON" - "$THM_GZIP_TRIAL/report.json" "$THM_QUOTA_FILESYSTEM" <<'PY'
 import json
 from pathlib import Path
 import sys
 from thermal_home_modeling.storage.residential_quota import quota_used_bytes
 
-root = Path(sys.argv[1])
-reports = [json.loads((root / f"v37-compact-trial-{index}-report.json").read_text()) for index in (1, 2)]
-if not all(report["storage_pass"] and report["performance_pass"] for report in reports):
-    sys.exit("Both Talon preflights must pass")
-if quota_used_bytes(sys.argv[2]) + max(report["projected_bytes"] for report in reports) > 170_000_000_000:
+report = json.loads(Path(sys.argv[1]).read_text())
+compact = report["compact"]
+if report["equivalent_cases"] != 720 or not report["storage_pass"]:
+    sys.exit("The 720-case parity and storage check must pass")
+for kind in ("simulation_records", "indexed_records"):
+    if compact[kind]["count"] != 720 or compact[kind]["compressed"] != 720:
+        sys.exit(f"Expected 720 gzip records for {kind}")
+if quota_used_bytes(sys.argv[2]) + report["projected_bytes"] > 170_000_000_000:
     sys.exit("Current quota usage plus projected campaign storage exceeds 170 GB")
-print(min(report["quota_stop_bytes"] for report in reports))
+print(report["quota_stop_bytes"])
 PY
 )
 export THM_QUOTA_STOP_BYTES
@@ -394,7 +327,7 @@ submit_shard() {
       --error="$THM_RUN_ROOT/logs/%x-%j.err" scripts/talon_residential.sbatch \
       --model-kind v37 --retention compact --fresh --selection "$THM_RUN_ROOT/selections/$shard/selected_cases.csv" \
       --weather-root "$THM_WEATHER_ROOT" --quota-filesystem "$THM_QUOTA_FILESYSTEM" \
-      --quota-stop-bytes "${THM_QUOTA_STOP_BYTES:?Run and pass both preflights first}"
+      --quota-stop-bytes "${THM_QUOTA_STOP_BYTES:?Pass the 720-case gzip validation and storage gate first}"
 }
 THM_SHARD_JOB_1=$(submit_shard shard-001)
 THM_SHARD_JOB_2=$(submit_shard shard-002)

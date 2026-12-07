@@ -3,6 +3,7 @@
 import argparse
 from collections import Counter
 import json
+from itertools import chain
 import math
 from pathlib import Path
 import statistics
@@ -15,6 +16,7 @@ from thermal_home_modeling.experiments.residential_native_design import (
 )
 from thermal_home_modeling.storage.residential_campaign import iter_records, read_manifest
 from thermal_home_modeling.storage.residential_integrity import verify_batch
+from thermal_home_modeling.utilities.files import read_json
 
 
 def prepare(destination, count):
@@ -37,6 +39,17 @@ def allocated(path):
     return 1024 * int(subprocess.check_output(("du", "-sk", str(path)), text=True).split()[0])
 
 
+def record_usage(paths):
+    count = compressed = logical = allocated_bytes = 0
+    for path in paths:
+        info = path.stat()
+        count += 1
+        compressed += path.suffix == ".gz"
+        logical += info.st_size
+        allocated_bytes += info.st_blocks * 512
+    return dict(count=count, compressed=compressed, logical_bytes=logical, allocated_bytes=allocated_bytes)
+
+
 def sample(batch, root):
     manifest = read_manifest(batch)
     verification = verify_batch(batch)
@@ -45,9 +58,12 @@ def sample(batch, root):
     if not verification["complete"] or not count or summary["failed"] or summary["cached_cases"]:
         raise ValueError(f"Preflight requires a verified, fresh, successful batch: {batch}")
     results = {}
+    simulation_paths = []
     peak_raw = 0
     for row in iter_records(batch, manifest):
-        result = json.loads(Path(row["result_path"]).read_text())
+        result_path = Path(row["result_path"])
+        result = read_json(result_path)
+        simulation_paths.append(result_path)
         values = {field: row[field] for metric in VARIABLES
                   for field in (metric, f"{metric.removesuffix('_j')}_kwh")}
         results[row["case_id"]] = dict(values, model_sha256=result["model_sha256"],
@@ -60,7 +76,10 @@ def sample(batch, root):
                 "assumptions_snapshot.json", "submission.json", "pilot_spec.json", "experiment.json",
                 "batch_manifest.json", "batch_summary.json", "progress.json"))
     views = sum(allocated(batch / f"batch_results.{kind}") for kind in ("csv", "parquet"))
+    indexed = batch / "records"
     return results, dict(count=count, verification_mode=verification["verification_mode"], allocated_bytes=total,
+                         simulation_records=record_usage(simulation_paths),
+                         indexed_records=record_usage(chain(indexed.glob("*.json"), indexed.glob("*.json.gz"))),
                          fixed_bytes=fixed, case_bytes=(total - fixed) / count, export_bytes_per_case=views / count,
                          peak_raw_and_generated_bytes=peak_raw, paths=sum(1 for _ in root.rglob("*")),
                          wall_throughput=summary["new_successful_simulations_per_minute"],

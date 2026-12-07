@@ -1,13 +1,14 @@
 """Durable native v3.7 result records and cleanup of their transient files."""
 
-import json
 import math
 from pathlib import Path
 import re
 import shutil
 
 from thermal_home_modeling.energyplus.residential_native import VARIABLES
-from thermal_home_modeling.utilities.files import fingerprint, sync_directory, write_json
+from thermal_home_modeling.utilities.files import fingerprint, read_json, sync_directory, write_json
+
+RESULT_NAMES = ("result.json.gz", "result.json")
 
 
 def retention_policy(manifest):
@@ -33,7 +34,7 @@ def validate_compact_result(path, record, signature):
     simulation_id = result["simulation_id"]
     if not re.fullmatch(r"res_[0-9a-f]{32}", simulation_id) or path.parent.name != simulation_id:
         raise ValueError("Invalid compact simulation ID")
-    if path.name != "result.json" or Path(result["result_path"]) != path:
+    if path.name not in RESULT_NAMES or Path(result["result_path"]) != path:
         raise ValueError("Compact result path differs")
     effective = result["effective_inputs"]
     if (effective["configuration"] != result["inputs"] or fingerprint(effective) != signature
@@ -61,7 +62,7 @@ def validate_compact_result(path, record, signature):
 
 
 def read_compact_result(path, signature):
-    return validate_compact_result(path, json.loads(path.read_text()), signature)
+    return validate_compact_result(path, read_json(path), signature)
 
 
 def prune_compact_artifacts(paths, result):
@@ -72,7 +73,8 @@ def prune_compact_artifacts(paths, result):
     directory = paths.output / simulation_id
     generated = paths.input / "generated" / simulation_id
     raw = directory / "energyplus"
-    if (Path(result["result_path"]) != directory / "result.json"
+    result_path = Path(result["result_path"])
+    if (result_path.parent != directory or result_path.name not in RESULT_NAMES
             or Path(result["generated_input"]) != generated / "model.idf"
             or Path(result["output_directory"]) != raw):
         raise ValueError("Compact artifact paths do not match the attempt roots")

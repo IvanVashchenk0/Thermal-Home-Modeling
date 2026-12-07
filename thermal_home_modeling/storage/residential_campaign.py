@@ -10,7 +10,7 @@ import pyarrow.parquet as pq
 
 from thermal_home_modeling.errors import StorageError
 from thermal_home_modeling.storage.residential_submission import iter_submission
-from thermal_home_modeling.utilities.files import atomic_destination, file_digest, fingerprint, write_json
+from thermal_home_modeling.utilities.files import atomic_destination, file_digest, fingerprint, read_json, write_json
 
 NUMERIC_COLUMNS = ("heating_load_j", "cooling_load_j", "runtime_seconds", "original_runtime_seconds")
 CHUNK_ROWS = 4096
@@ -118,8 +118,9 @@ def iter_plan(directory, manifest, *, validate_submission=False):
         raise StorageError(f"Invalid residential case plan: {exc}") from exc
 
 
-def write_record(directory, ordinal, row, *, durable=False):
-    path = directory / "records" / f"{ordinal:08d}.json"
+def write_record(directory, ordinal, row, *, durable=False, compress=False):
+    suffix = ".json.gz" if compress else ".json"
+    path = directory / "records" / f"{ordinal:08d}{suffix}"
     write_json(path, dict(row, record_sha256=fingerprint(row)), compact=True, sort_keys=False, durable=durable)
 
 
@@ -127,19 +128,25 @@ def iter_records(directory, manifest, *, validate_submission=False):
     records = directory / "records"
     total = manifest.get("plan_count", 0)
     try:
+        formats = bytearray(total)
+        compact = manifest.get("retention") == "compact"
         if records.exists():
             with os.scandir(records) as entries:
                 for entry in entries:
-                    if entry.name.endswith(".json"):
-                        index = int(entry.name.removesuffix(".json"))
-                        if index < 0 or index >= total or entry.name != f"{index:08d}.json":
+                    compressed = compact and entry.name.endswith(".json.gz")
+                    suffix = ".json.gz" if compressed else ".json"
+                    if entry.name.endswith(suffix):
+                        index = int(entry.name.removesuffix(suffix))
+                        if not 0 <= index < total or entry.name != f"{index:08d}{suffix}" or formats[index]:
                             raise ValueError(f"unexpected or duplicate record index: {entry.name}")
+                        formats[index] = 2 if compressed else 1
         ids = set()
         for plan in iter_plan(directory, manifest, validate_submission=validate_submission):
             ordinal = plan["ordinal"]
-            path = records / f"{ordinal:08d}.json"
+            suffix = ".json.gz" if ordinal < total and formats[ordinal] == 2 else ".json"
+            path = records / f"{ordinal:08d}{suffix}"
             try:
-                row = json.loads(path.read_text())
+                row = read_json(path)
             except FileNotFoundError:
                 continue
             digest = row.pop("record_sha256")

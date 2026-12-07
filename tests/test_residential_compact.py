@@ -16,10 +16,10 @@ from thermal_home_modeling.errors import StorageError
 from thermal_home_modeling.experiments import residential as pipeline
 from thermal_home_modeling.experiments import residential_native_design as design
 from thermal_home_modeling.storage import residential_quota as quota
-from thermal_home_modeling.storage.residential_campaign import read_manifest
+from thermal_home_modeling.storage.residential_campaign import read_manifest, write_record
 from thermal_home_modeling.storage.residential_consolidation import consolidate_native_batches
 from thermal_home_modeling.storage.residential_integrity import recover_exports, verify_batch
-from thermal_home_modeling.utilities.files import file_digest, write_json
+from thermal_home_modeling.utilities.files import file_digest, fingerprint, read_json, write_json
 
 
 @pytest.fixture
@@ -57,8 +57,8 @@ def test_compact_cleanup_follows_both_commits_and_reuses_results(native, monkeyp
         assert threading.current_thread().name.startswith("energyplus-case")
         result_path = Path(result["result_path"])
         assert result_path.is_file() and Path(result["generated_input"]).is_file()
-        assert any(json.loads(record.read_text())["simulation_id"] == result["simulation_id"]
-                   for record in (batch / "records").glob("*.json"))
+        assert any(read_json(record)["simulation_id"] == result["simulation_id"]
+                   for record in (batch / "records").glob("*.json.gz"))
         checked.append(result_path)
         prune(paths, result)
 
@@ -67,7 +67,8 @@ def test_compact_cleanup_follows_both_commits_and_reuses_results(native, monkeyp
         pipeline.run_residential_batch(cases[:2], batch_directory=batch, retention="compact", **options)
     assert len(checked) == 2
     for result_path in checked:
-        result = json.loads(result_path.read_text())
+        assert result_path.name == "result.json.gz" and result_path.read_bytes().startswith(b"\x1f\x8b")
+        result = read_json(result_path)
         assert not Path(result["generated_input"]).parent.exists()
         assert not Path(result["output_directory"]).exists()
         assert result["execution"]["return_code"] == 0
@@ -80,6 +81,7 @@ def test_compact_cleanup_follows_both_commits_and_reuses_results(native, monkeyp
     assert verify_batch(resumed.directory)["complete"]
     full = pipeline.run_residential_batch(cases[:2], **options)
     assert full.summary["cached_cases"] == 0 and runner.run.call_count == 4
+    assert len(list((full.directory / "records").glob("*.json"))) == 2
     assert verify_batch(full.directory)["verification_mode"] == "full_raw_artifacts"
 
 
@@ -95,10 +97,10 @@ def test_interrupted_compact_commit_resumes_and_prunes(native, monkeypatch, duri
         patch.setattr(pipeline, "prune_compact_artifacts" if during_cleanup else "write_record", interrupt)
         with pytest.raises((OSError, StorageError), match="interrupted durable write or deletion"):
             pipeline.run_residential_batch(cases[:1], batch_directory=batch, retention="compact", **options)
-    result = json.loads(next(options["paths"].output.glob("res_*/result.json")).read_text())
+    result = read_json(next(options["paths"].output.glob("res_*/result.json.gz")))
     assert Path(result["generated_input"]).exists()
     assert Path(result["output_directory"]).exists()
-    assert len(list((batch / "records").glob("*.json"))) == int(during_cleanup)
+    assert len(list((batch / "records").glob("*.json.gz"))) == int(during_cleanup)
     resumed = pipeline.resume_residential_batch(batch, **resume_options(options))
     assert resumed.summary["cached_cases"] == 1 and runner.run.call_count == 1
     assert not Path(result["generated_input"]).parent.exists() and not Path(result["output_directory"]).exists()
@@ -113,7 +115,7 @@ def test_failed_compact_run_keeps_diagnostics(native, monkeypatch):
 
     monkeypatch.setattr(pipeline, "case_outputs", bad_output)
     outcome = pipeline.run_residential_batch(cases[:1], retention="compact", **options)
-    result = json.loads(next(options["paths"].output.glob("res_*/result.json")).read_text())
+    result = read_json(next(options["paths"].output.glob("res_*/result.json.gz")))
     assert outcome.summary["failed"] == 1
     assert Path(result["generated_input"]).is_file()
     assert (Path(result["output_directory"]) / "eplusout.err").is_file()
@@ -124,8 +126,8 @@ def test_failed_compact_run_keeps_diagnostics(native, monkeypatch):
 def test_compact_checksum_and_index_integrity(native):
     options, runner, cases, _ = native
     outcome = pipeline.run_residential_batch(cases[:1], retention="compact", **options)
-    path = next(options["paths"].output.glob("res_*/result.json"))
-    result = json.loads(path.read_text())
+    path = next(options["paths"].output.glob("res_*/result.json.gz"))
+    result = read_json(path)
     result["outputs"]["zone_heating_j"]["value"] += 1
     write_json(path, result)
     report = verify_batch(outcome.directory)
@@ -134,14 +136,49 @@ def test_compact_checksum_and_index_integrity(native):
         recover_exports(outcome.directory)
     resumed = pipeline.resume_residential_batch(outcome.directory, **resume_options(options))
     assert resumed.summary["cached_cases"] == 0 and runner.run.call_count == 2
-    indexed = next((resumed.directory / "records").glob("*.json"))
-    from thermal_home_modeling.storage.residential_campaign import write_record
-    row = json.loads(indexed.read_text())
+    indexed = next((resumed.directory / "records").glob("*.json.gz"))
+    row = read_json(indexed)
     row.pop("record_sha256")
     row["warning_count"] += 1
-    write_record(resumed.directory, 0, row)
+    write_record(resumed.directory, 0, row, compress=True)
     report = verify_batch(resumed.directory)
     assert any("differs from indexed record" in error for error in report["errors"])
+
+
+def test_mixed_legacy_and_gzip_compact_records_recover_and_resume(native):
+    options, runner, cases, _ = native
+    outcome = pipeline.run_residential_batch(cases[:2], retention="compact", **options)
+    indexed = outcome.directory / "records" / "00000000.json.gz"
+    row = read_json(indexed)
+    source = Path(row["result_path"])
+    legacy = source.with_suffix("")
+    result = read_json(source)
+    result.pop("record_sha256")
+    result["result_path"] = row["result_path"] = str(legacy)
+    write_json(legacy, dict(result, record_sha256=fingerprint(result)))
+    row.pop("record_sha256")
+    write_record(outcome.directory, 0, row)
+    with pytest.raises(StorageError, match="duplicate record index"):
+        recover_exports(outcome.directory)
+    source.unlink()
+    indexed.unlink()
+
+    assert recover_exports(outcome.directory)["complete"]
+    resumed = pipeline.resume_residential_batch(outcome.directory, **resume_options(options))
+    assert resumed.summary["cached_cases"] == 2 and runner.run.call_count == 2
+    assert len(list((resumed.directory / "records").glob("*.json.gz"))) == 2
+    assert verify_batch(resumed.directory)["complete"]
+
+
+def test_truncated_gzip_result_fails_verification_and_cache_reuse(native):
+    options, runner, cases, _ = native
+    outcome = pipeline.run_residential_batch(cases[:1], retention="compact", **options)
+    result_path = next(options["paths"].output.glob("res_*/result.json.gz"))
+    result_path.write_bytes(result_path.read_bytes()[:-8])
+    report = verify_batch(outcome.directory)
+    assert not report["complete"] and any("Invalid gzip record" in error for error in report["errors"])
+    resumed = pipeline.resume_residential_batch(outcome.directory, **resume_options(options))
+    assert resumed.summary["cached_cases"] == 0 and runner.run.call_count == 2
 
 
 def test_quota_monitor_drains_active_worker_and_defers_exports(native, monkeypatch):
