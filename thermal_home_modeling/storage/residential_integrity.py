@@ -16,8 +16,9 @@ from thermal_home_modeling.storage.residential_campaign import (
     CHUNK_ROWS, MANIFEST_VERSION, check_artifacts, export_records,
     frame_for_rows, iter_records, read_manifest,
 )
+from thermal_home_modeling.storage.residential_compact import read_compact_result, retention_policy
 from thermal_home_modeling.storage.result_store import export_dataframe
-from thermal_home_modeling.utilities.files import file_digest, write_json
+from thermal_home_modeling.utilities.files import file_digest, fingerprint, write_json
 
 
 def _records(directory: Path) -> tuple[dict, list[dict]]:
@@ -82,6 +83,8 @@ def verify_batch(batch: Path) -> dict:
     manifest = read_manifest(directory)
     if manifest.get("schema_version") == MANIFEST_VERSION:
         return _verify_current(directory, manifest)
+    if retention_policy(manifest) != "full":
+        raise StorageError("Compact retention requires an indexed batch manifest")
     manifest, rows = _records(directory)
     errors = []
     if manifest.get("results") != rows:
@@ -105,7 +108,8 @@ def verify_batch(batch: Path) -> dict:
         errors.append(f"{len(failed)} simulations failed")
     for row in rows:
         _verify_raw(row, errors)
-    return {"batch": str(directory), "expected_cases": len(manifest["cases"]), "indexed_records": len(rows),
+    return {"batch": str(directory), "verification_mode": "full_raw_artifacts",
+            "expected_cases": len(manifest["cases"]), "indexed_records": len(rows),
             "failed_simulations": failed, "complete": not errors, "errors": errors}
 
 
@@ -119,7 +123,6 @@ def _verify_raw(row, errors):
                 or not result["success"] or result["inputs"] != {key: row[key] for key in result["inputs"]}):
             raise ValueError("result identity or inputs differ")
         from thermal_home_modeling.experiments.residential import case_outputs
-        from thermal_home_modeling.utilities.files import fingerprint
         run_manifest = json.loads((model.parent/'run_manifest.json').read_text())
         if fingerprint(run_manifest['effective_inputs']) != result['input_signature']:
             raise ValueError('effective input signature differs')
@@ -142,11 +145,47 @@ def _verify_raw(row, errors):
             raise ValueError("EnergyPlus completion files are missing")
         if EnergyPlusRunner._check_completion(raw, result["return_code"])[0]:
             raise ValueError("EnergyPlus completion check failed")
+        return result, run_manifest["effective_inputs"]
     except (OSError, ValueError, KeyError, TypeError, ThermalModelingError) as exc:
         errors.append(f"{row['simulation_id']}: raw artifact traceability failed: {exc}")
 
 
-def _matches_export(row, actual, *, csv_text=False):
+def _verify_compact(row, manifest, weather_hashes):
+    from thermal_home_modeling.experiments.residential import residential_index_row
+
+    path = Path(row["result_path"])
+    result = read_compact_result(path, row["input_signature"])
+    effective = result["effective_inputs"]
+    engine = manifest["energyplus"]
+    city_id = row["city_id"]
+    if (any(effective[key] != value for key, value in manifest["native_provenance"].items())
+            or effective["energyplus_version"] != engine["version"]
+            or effective["executable_sha256"] != engine["executable_sha256"]
+            or effective["weather_sha256"] != weather_hashes[city_id]
+            or result["catalog_revision"] != manifest["catalog_revision"]):
+        raise ValueError("Compact provenance differs from the batch")
+    expected = residential_index_row(manifest["batch_id"], dict(result, cached=row["cached"]))
+    actual = row.copy()
+    stages = json.loads(actual.pop("stage_timings_json"))
+    persistence = stages.pop("simulation_record_persistence_seconds", None)
+    if persistence is not None and (type(persistence) not in (float, int)
+                                    or not math.isfinite(persistence) or persistence < 0):
+        raise ValueError("Invalid compact persistence timing")
+    if stages != json.loads(expected.pop("stage_timings_json")) or actual != expected:
+        raise ValueError("Compact result differs from indexed record")
+    return result, effective
+
+
+def _compact_weather_hashes(directory, manifest):
+    if "case_plan_sha256" not in manifest:
+        return {}
+    config = json.loads((directory / "assumptions_snapshot.json").read_text())["v37"]
+    if fingerprint(config) != manifest["native_provenance"]["catalog"]:
+        raise StorageError("Compact native catalog differs from the batch snapshot")
+    return {city.lower().replace(" ", "_"): digest for city, digest in config["weather_sha256"].items()}
+
+
+def _matches_export(row, actual, *, csv_text=False, exact=False):
     for column, actual_value in actual.items():
         value = row.get(column)
         if csv_text:
@@ -161,17 +200,22 @@ def _matches_export(row, actual, *, csv_text=False):
                     return False
             elif isinstance(value, bool):
                 actual_value = {"True": True, "False": False}.get(actual_value)
-        if not _equal(value, actual_value):
+                if actual_value is None:
+                    return False
+        matches = value == actual_value if exact else _equal(value, actual_value)
+        if not matches:
             return False
     return not (row.keys() - actual.keys())
 
 
-def _verify_current(directory, manifest):
+def _verify_current(directory, manifest, *, on_verified=None):
     check_artifacts(directory, manifest)
     errors = []
     failed = []
     count = 0
+    compact = retention_policy(manifest) == "compact"
     expected = manifest.get("plan_count", manifest["requested_cases"])
+    weather_hashes = _compact_weather_hashes(directory, manifest) if compact else {}
     if "case_plan_sha256" not in manifest:
         errors.append("Effective case preparation did not finish")
     with ExitStack() as stack:
@@ -204,7 +248,7 @@ def _verify_current(directory, manifest):
                     actual = next(reader, None)
                     if actual is not None:
                         export_columns[name] = set(actual)
-                    if actual is None or not _matches_export(row, actual, csv_text=name == "CSV"):
+                    if actual is None or not _matches_export(row, actual, csv_text=name == "CSV", exact=compact):
                         errors.append(f"{name}: differs from ordered record {count} ({row['simulation_id']})")
                         export_errors.add(name)
                 except (OSError, ValueError, TypeError, csv.Error) as exc:
@@ -212,7 +256,17 @@ def _verify_current(directory, manifest):
                     export_errors.add(name)
             if not row["success"]:
                 failed.append(row["simulation_id"])
-            _verify_raw(row, errors)
+                continue
+            if compact:
+                try:
+                    verified = _verify_compact(row, manifest, weather_hashes)
+                except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                    errors.append(f"{row['simulation_id']}: compact record verification failed: {exc}")
+                    continue
+            else:
+                verified = _verify_raw(row, errors)
+            if verified and on_verified:
+                on_verified(row, *verified)
         for name, reader in exports.items():
             if name in export_errors:
                 continue
@@ -227,7 +281,8 @@ def _verify_current(directory, manifest):
         errors.append(f"{count} indexed records for {expected} cases")
     if failed:
         errors.append(f"{len(failed)} simulations failed")
-    return {"batch": str(directory), "expected_cases": expected, "indexed_records": count,
+    return {"batch": str(directory), "verification_mode": "compact_records" if compact else "full_raw_artifacts",
+            "expected_cases": expected, "indexed_records": count,
             "failed_simulations": failed, "complete": not errors, "errors": errors}
 
 
@@ -237,6 +292,14 @@ def recover_exports(batch: Path) -> dict:
     manifest = read_manifest(directory)
     if manifest.get("schema_version") == MANIFEST_VERSION:
         check_artifacts(directory, manifest)
+        if retention_policy(manifest) == "compact":
+            weather_hashes = _compact_weather_hashes(directory, manifest)
+            for row in iter_records(directory, manifest, validate_submission=True):
+                if row["success"]:
+                    try:
+                        _verify_compact(row, manifest, weather_hashes)
+                    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+                        raise StorageError(f"Could not verify compact result {row['simulation_id']}: {exc}") from exc
         if export_records(directory, manifest) is None:
             raise StorageError("No indexed records to recover")
         return _verify_current(directory, manifest)

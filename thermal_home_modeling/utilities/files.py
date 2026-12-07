@@ -10,7 +10,32 @@ from typing import Any, Iterator
 
 
 @contextmanager
-def atomic_destination(destination: Path) -> Iterator[Path]:
+def atomic_directory(destination: Path) -> Iterator[Path]:
+    """Publish a set of files together at a new destination."""
+    if destination.exists():
+        raise FileExistsError(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f".{destination.name}.", dir=destination.parent) as staging:
+        temporary = Path(staging)
+        yield temporary
+        sync_directory(temporary)
+        if destination.exists():
+            raise FileExistsError(destination)
+        temporary.rename(destination)
+        sync_directory(destination.parent)
+
+
+def sync_directory(directory: Path) -> None:
+    """Persist directory entries after publishing a checkpoint."""
+    descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def atomic_destination(destination: Path, *, durable: bool = False) -> Iterator[Path]:
     """Write beside the destination, then atomically replace it on success."""
     destination.parent.mkdir(parents=True, exist_ok=True)
     descriptor, name = tempfile.mkstemp(prefix=f".{destination.name}.", suffix=".tmp", dir=destination.parent)
@@ -21,13 +46,16 @@ def atomic_destination(destination: Path) -> Iterator[Path]:
         with temporary.open("rb") as handle:
             os.fsync(handle.fileno())
         os.replace(temporary, destination)
+        if durable:
+            sync_directory(destination.parent)
     finally:
         temporary.unlink(missing_ok=True)
 
 
-def write_json(path: Path, payload: Any, *, compact: bool = False, sort_keys: bool = True) -> None:
+def write_json(path: Path, payload: Any, *, compact: bool = False, sort_keys: bool = True,
+               durable: bool = False) -> None:
     """Persist JSON atomically; NaN and infinity are never valid records."""
-    with atomic_destination(path) as temporary:
+    with atomic_destination(path, durable=durable) as temporary:
         formatting = {"separators": (",", ":")} if compact else {"indent": 2}
         temporary.write_text(json.dumps(payload, sort_keys=sort_keys, allow_nan=False, **formatting) + "\n", encoding="utf-8")
 

@@ -118,9 +118,9 @@ def iter_plan(directory, manifest, *, validate_submission=False):
         raise StorageError(f"Invalid residential case plan: {exc}") from exc
 
 
-def write_record(directory, ordinal, row):
+def write_record(directory, ordinal, row, *, durable=False):
     path = directory / "records" / f"{ordinal:08d}.json"
-    write_json(path, dict(row, record_sha256=fingerprint(row)), compact=True, sort_keys=False)
+    write_json(path, dict(row, record_sha256=fingerprint(row)), compact=True, sort_keys=False, durable=durable)
 
 
 def iter_records(directory, manifest, *, validate_submission=False):
@@ -165,12 +165,14 @@ def frame_for_rows(rows, columns=None):
     return frame
 
 
-def _export_layout(rows):
+def _export_layout(rows, *, check=None):
     examples = {}
     observed = {}
     count = 0
     for row in rows:
         count += 1
+        if check and count % CHUNK_ROWS == 0:
+            check()
         for name, value in row.items():
             observed[name] = observed.get(name, 0) + 1
             examples.setdefault(name, {})[type(value)] = value
@@ -199,9 +201,9 @@ def _export_layout(rows):
     return count, list(examples), dtypes, schema
 
 
-def export_records(directory, manifest, *, expected_count=None):
+def export_records(directory, manifest, *, expected_count=None, check=None):
     """Generate both research views with bounded buffers from committed records."""
-    count, columns, dtypes, schema = _export_layout(iter_records(directory, manifest))
+    count, columns, dtypes, schema = _export_layout(iter_records(directory, manifest), check=check)
     if expected_count is not None and count != expected_count:
         raise StorageError(f"Expected {expected_count} batch records for export; found {count}")
     if not count:
@@ -213,6 +215,8 @@ def export_records(directory, manifest, *, expected_count=None):
             with csv_temporary.open("w", encoding="utf-8", newline="") as csv_file, pq.ParquetWriter(parquet_temporary, schema) as parquet:
                 written = 0
                 while chunk := list(islice(rows, CHUNK_ROWS)):
+                    if check:
+                        check()
                     # Construct columns directly so an all-null chunk uses the
                     # dtype established by the entire campaign.
                     frame = pd.DataFrame({name: pd.Series([row.get(name) for row in chunk], dtype=dtypes[name])
@@ -222,6 +226,8 @@ def export_records(directory, manifest, *, expected_count=None):
                     written += len(chunk)
                 if written != count:
                     raise StorageError("Batch records changed during dataset export")
+            if check:
+                check()
     except (OSError, ValueError, TypeError) as exc:
         raise StorageError(f"Dataset export failed; JSON checkpoints remain available: {exc}") from exc
     return csv_path, parquet_path

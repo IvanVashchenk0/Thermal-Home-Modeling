@@ -36,10 +36,11 @@ class CampaignStop:
 
 
 class ResidentialProgress:
-    def __init__(self, directory, total, interval, started):
+    def __init__(self, directory, total, interval, started, *, quota=None):
         self.directory = directory
         self.interval = interval
         self.started = started
+        self.quota = quota
         self.execution_started = None
         self.execution_finished = None
         self.last_update = float("-inf")
@@ -121,6 +122,8 @@ class ResidentialProgress:
                        ),
                        last_updated_at=datetime.now(timezone.utc).isoformat())
         path = self.directory / "progress.json"
+        if self.quota:
+            payload["quota"] = self.quota.state
         write_json(path, payload, compact=True)
         self.bytes += path.stat().st_size
         self.seconds += time.perf_counter() - now

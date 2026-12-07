@@ -153,6 +153,7 @@ These timings measure orchestration on the workstation. Use the
 [41,472-case Talon runbook](talon.md#frozen-41472-case-native-benchmark) to
 measure EnergyPlus throughput, CPU-time utilization, and storage on Talon.
 Phase 2 still keeps compact identity sets proportional to case count. Full
-verification reads and reparses the retained raw outputs. Native campaigns
-retain raw files, so the 414,720-case research run still requires approved
-Talon capacity for its data and inode footprint.
+verification reads and reparses the retained raw outputs. The optional native
+compact policy removes successful raw outputs after both checkpoints are
+durable. Measure compact storage, inode demand, and throughput on Talon with
+the [remaining-campaign preflight](talon.md#remaining-373248-native-v37-cases).

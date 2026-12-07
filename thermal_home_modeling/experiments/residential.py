@@ -1,6 +1,7 @@
 """Residential planning/checkpoints on the shared coordinator, runner and SQL parser."""
 from array import array
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextlib import nullcontext
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
 from itertools import product
@@ -22,7 +23,7 @@ from thermal_home_modeling.energyplus.installation import detect_energyplus
 from thermal_home_modeling.energyplus.residential_model import LOAD_VARIABLES, PARSER_CONFIG, generate_residential_model, load_v0_configuration, symmetric_180
 from thermal_home_modeling.energyplus.result_parser import SQLiteResultParser
 from thermal_home_modeling.energyplus.runner import EnergyPlusRunner
-from thermal_home_modeling.errors import ConfigurationError, ThermalModelingError
+from thermal_home_modeling.errors import ConfigurationError, StorageError, ThermalModelingError
 from thermal_home_modeling.experiments.coordinator import coordinate_cases
 from thermal_home_modeling.experiments.residential_progress import CampaignStop, ResidentialProgress
 from thermal_home_modeling.experiments.cpu_resources import cpu_limits
@@ -32,8 +33,12 @@ from thermal_home_modeling.models.residential import ResidentialInput
 from thermal_home_modeling.storage.residential_campaign import (
     MANIFEST_VERSION, check_artifacts, export_records, iter_plan, read_manifest, write_plan, write_record,
 )
+from thermal_home_modeling.storage.residential_compact import (
+    durable_directory, prune_compact_artifacts, retention_policy, validate_compact_result, write_compact_result,
+)
+from thermal_home_modeling.storage.residential_quota import QuotaMonitor, QuotaPause
 from thermal_home_modeling.storage.residential_submission import freeze_submission, iter_submission, resume_inputs
-from thermal_home_modeling.utilities.files import file_digest, fingerprint, write_json
+from thermal_home_modeling.utilities.files import file_digest, fingerprint, sync_directory, write_json
 from thermal_home_modeling.weather.discovery import discover_weather
 
 logger = logging.getLogger(__name__)
@@ -76,7 +81,7 @@ def case_outputs(raw, generated):
     return SQLiteResultParser(OutputConfig()).parse_raw_annual_variables(raw, LOAD_VARIABLES, key=PARSER_CONFIG['key'])
 
 
-def _cached(paths, signature, candidates=None, *, timings=None):
+def _cached(paths, signature, candidates=None, *, timings=None, retention="full"):
     # Only matching candidate SQL is opened.
     def digest(path):
         started = time.perf_counter()
@@ -90,6 +95,10 @@ def _cached(paths, signature, candidates=None, *, timings=None):
         try:
             result = json.loads(path.read_text())
             if not result["success"] or result["input_signature"] != signature:
+                continue
+            if retention == "compact":
+                return {**validate_compact_result(path, result, signature), "cached": True}
+            if "compact_record_version" in result:
                 continue
             raw, generated = Path(result["output_directory"]), Path(result["generated_input"])
             manifest = json.loads((generated.parent / "run_manifest.json").read_text())
@@ -112,7 +121,7 @@ def _cached(paths, signature, candidates=None, *, timings=None):
             if outputs != result["outputs"]:
                 continue
             return {**result, "cached": True}
-        except (OSError, ValueError, KeyError, TypeError, ThermalModelingError):
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, ThermalModelingError):
             continue
     return None
 
@@ -195,14 +204,14 @@ def _cache_index(paths, signatures, *, tick=None, monitor=None):
     return candidates
 
 
-def _validate_candidates(paths, signature, candidates, check=None):
+def _validate_candidates(paths, signature, candidates, check=None, *, retention="full"):
     timings = {}
     checked = 0
     for _, path in sorted(candidates, key=lambda item: (-item[0], str(item[1]))):
         if check:
             check()
         checked += 1
-        hit = _cached(paths, signature, (path,), timings=timings)
+        hit = _cached(paths, signature, (path,), timings=timings, retention=retention)
         if hit:
             return hit, checked, timings
     return None, checked, timings
@@ -225,11 +234,16 @@ def prepare_residential_cases(cases, catalog, mappings, assumptions, installatio
     return plans
 
 
-def _validate_plan_cache(paths, plans, candidates, workers, stop, tick, report, monitor):
+def _validate_plan_cache(paths, plans, candidates, workers, check, tick, report, monitor, *,
+                         retention="full", on_hit=None):
     def validate(plan):
-        return _validate_candidates(paths, plan["input_signature"], candidates.get(plan["input_signature"], ()), stop.check)
+        validation = _validate_candidates(paths, plan["input_signature"], candidates.get(plan["input_signature"], ()),
+                                          check, retention=retention)
+        if on_hit and validation[0]:
+            on_hit(plan["ordinal"], validation[0])
+        return validation
 
-    if workers == 1:
+    if workers == 1 and on_hit is None:
         for plan in plans:
             tick()
             if plan["input_signature"] in candidates:
@@ -282,7 +296,8 @@ def _validate_plan_cache(paths, plans, candidates, workers, stop, tick, report, 
         monitor.data["active_cache_validators"] = 0
 
 
-def execute_residential_case(plan, catalog, assumptions, paths, installation, settings, campaign_directory):
+def execute_residential_case(plan, catalog, assumptions, paths, installation, settings, campaign_directory, *,
+                             retention="full"):
     if plan["cached_result"] is not None:
         return plan["cached_result"]
     case = plan["case"]
@@ -321,7 +336,10 @@ def execute_residential_case(plan, catalog, assumptions, paths, installation, se
         stages['input_file_operations_seconds'] = time.perf_counter()-stage_start
         execution = EnergyPlusRunner((str(installation.executable),), settings.timeout_seconds).run(
             generated, case.weather_file, raw, simulation_id=simulation_id)
-        write_json(directory / "execution.json", asdict(execution))
+        if retention == "compact":
+            result["execution"] = asdict(execution)
+        else:
+            write_json(directory / "execution.json", asdict(execution))
         result.update(return_code=execution.return_code, energyplus_runtime_seconds=execution.runtime_seconds,
                       error_type=execution.error_type, error_message=execution.error_message)
         if execution.success:
@@ -339,7 +357,13 @@ def execute_residential_case(plan, catalog, assumptions, paths, installation, se
         result['warnings'] = read_warnings(raw)
         result["finished_at"] = datetime.now(timezone.utc).isoformat()
         persistence = time.perf_counter()
-        write_json(directory / "result.json", result)
+        if retention == "compact":
+            result.update(compact_record_version=1, effective_inputs=plan["effective"])
+            directory.mkdir(parents=True, exist_ok=True)
+            sync_directory(directory.parent)
+            write_compact_result(directory / "result.json", result)
+        else:
+            write_json(directory / "result.json", result)
         result["stage_timings"]["simulation_record_persistence_seconds"] = time.perf_counter() - persistence
     return result
 
@@ -378,10 +402,22 @@ def _git_provenance():
         return {"commit": None, "dirty": None}
 
 
-def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allow_large=False, on_progress=None,
+def run_residential_batch(cases, *, retention="full", quota_filesystem=None, quota_stop_bytes=None, **options):
+    retention_policy({"retention": retention})
+    if retention == "compact" and options.get("selection") is None and (
+            not cases or any(case.model_kind != "v37" for case in cases)):
+        raise ConfigurationError("Compact retention requires native v3.7 cases")
+    quota = None
+    if quota_filesystem is not None or quota_stop_bytes is not None:
+        quota = QuotaMonitor(quota_filesystem, quota_stop_bytes)
+    with quota if quota else nullcontext():
+        return _run_residential_batch(cases, retention=retention, quota=quota, **options)
+
+
+def _run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allow_large=False, on_progress=None,
                           settings=None, installation=None, paths=None, catalog=None, mappings=None, assumptions=None,
                           parent_batch=None, experiment=None, batch_directory=None, selection=None,
-                          weather_root=None, stop=None, expected_signatures=None):
+                          weather_root=None, stop=None, expected_signatures=None, retention, quota):
     start = time.perf_counter()
     settings = settings or Settings.from_env()
     paths = paths or MVPPaths.default()
@@ -391,9 +427,17 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
     if not cases and selection is None:
         raise ConfigurationError("A batch needs at least one valid case")
     stop = stop or CampaignStop()
+    compact = retention == "compact"
     batch_id = Path(batch_directory).name if batch_directory else "residential_" + uuid4().hex
     directory = Path(batch_directory).resolve() if batch_directory else paths.output / "batches" / batch_id
+    if compact:
+        durable_directory(directory.parent)
+        durable_directory(paths.input / "generated")
+        durable_directory(paths.output)
     directory.mkdir(parents=True, exist_ok=False)
+    if compact:
+        sync_directory(directory.parent)
+        (directory / "records").mkdir()
     if selection is not None or any(case.model_kind == "v37" for case in cases):
         from thermal_home_modeling.energyplus.residential_native import _CONFIG
         assumptions = dict(assumptions, v37=_CONFIG)
@@ -418,12 +462,15 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
                               cache_validation_workers_requested=settings.cache_validation_workers,
                               cache_validation_workers_effective=cache_workers if reuse else 0,
                               timeout_seconds=settings.timeout_seconds)
+    if quota:
+        execution_settings.update(quota_filesystem=quota.filesystem, quota_stop_bytes=quota.stop_bytes)
     manifest = dict(schema_version=MANIFEST_VERSION, batch_id=batch_id, workflow="residential_v0",
                     status="running", mode=mode, max_workers=limit, requested_workers=requested_workers,
                     cpu_limits=limits, parent_batch=parent_batch, artifact_sha256=artifacts,
                     requested_cases=source["count"], catalog_revision=catalog["workbook_sha256"],
-                    started_at=datetime.now(timezone.utc).isoformat(), execution_settings=execution_settings)
-    monitor = ResidentialProgress(directory, source["count"], settings.progress_interval, start)
+                    started_at=datetime.now(timezone.utc).isoformat(), execution_settings=execution_settings,
+                    retention=retention)
+    monitor = ResidentialProgress(directory, source["count"], settings.progress_interval, start, quota=quota)
     states = [] if on_progress is not None else None
     runtimes = array("d")
     stage_totals = {}
@@ -442,7 +489,7 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
         last_checkpoint = now
         path = directory / "batch_manifest.json"
         manifest["committed_records"] = monitor.data["completed_configurations"]
-        write_json(path, manifest, compact=True)
+        write_json(path, manifest, compact=True, durable=compact)
         timings["checkpoint_seconds"] += time.perf_counter() - now
         timings["checkpoint_bytes"] += path.stat().st_size
 
@@ -450,7 +497,8 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
         started = time.perf_counter()
         try:
             if expected_count is not None or monitor.data["completed_configurations"]:
-                return export_records(directory, manifest, expected_count=expected_count)
+                return export_records(directory, manifest, expected_count=expected_count,
+                                      check=quota.check if quota else None)
         finally:
             timings["export_seconds"] += time.perf_counter() - started
 
@@ -463,11 +511,27 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
                     data["failed_simulations"], data["cached_configurations"], time.perf_counter() - start,
                     [dict(state) for state in states]))
 
-    def commit(index, result, *, from_worker):
+    def persist(index, result):
         row = residential_index_row(batch_id, result)
         persistence = time.perf_counter()
-        write_record(directory, index, row)
-        timings["batch_record_persistence_seconds"] += time.perf_counter() - persistence
+        write_record(directory, index, row, durable=compact)
+        return row, time.perf_counter() - persistence
+
+    def persist_compact(index, result):
+        result["_batch_record"] = persist(index, result)
+        if result["success"] and (not result["cached"] or parent_batch):
+            started = time.perf_counter()
+            try:
+                prune_compact_artifacts(paths, result)
+            except (OSError, ValueError) as exc:
+                result["_cleanup_error"] = exc
+            result["_cleanup_seconds"] = time.perf_counter() - started
+
+    def commit(index, result, *, from_worker):
+        row, persistence = result["_batch_record"] if compact else persist(index, result)
+        timings["batch_record_persistence_seconds"] += persistence
+        if "_cleanup_seconds" in result:
+            stage_totals["compact_cleanup_seconds"] = stage_totals.get("compact_cleanup_seconds", 0) + result["_cleanup_seconds"]
         if states is not None:
             states[index].update(status=row["status"], runtime_seconds=row["runtime_seconds"])
         monitor.committed(row, from_worker=from_worker)
@@ -477,6 +541,9 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
             for key, value in result.get("stage_timings", {}).items():
                 if value is not None:
                     stage_totals[key] = stage_totals.get(key, 0) + value
+        if "_cleanup_error" in result:
+            error = result["_cleanup_error"]
+            raise StorageError(f"Compact cleanup failed for {result['simulation_id']}: {error}") from error
 
     def remember(kind, index, result):
         if kind == "started":
@@ -486,8 +553,13 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
         else:
             commit(index, result, from_worker=True)
 
-    def tick():
+    def check():
+        if quota:
+            quota.check()
         stop.check()
+
+    def tick():
+        check()
         checkpoint()
         monitor.publish()
 
@@ -498,18 +570,20 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
     checkpoint(force=True)
     monitor.publish(force=True)
     try:
-        stop.check()
+        check()
         installation = installation or detect_energyplus(settings.energyplus_exe)
         manifest["git"] = _git_provenance()
         identity = _input_identity(installation)
         manifest["energyplus"] = dict(version=installation.version, executable=str(installation.executable),
                                       executable_sha256=identity[1])
+        if compact:
+            manifest["native_provenance"] = dict(catalog=identity[2], generator_sha256=identity[3])
         weather_hashes = {}
         v0_models = {}
 
         def plans():
             for ordinal, plan in enumerate(_plan_cases(
-                iter_submission(directory, source, check=stop.check), catalog, mappings, assumptions,
+                iter_submission(directory, source, check=check), catalog, mappings, assumptions,
                 installation, identity, weather_hashes, tick=tick,
             )):
                 if plan["model"] is not None:
@@ -556,7 +630,8 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
 
             try:
                 _validate_plan_cache(paths, iter_plan(directory, manifest), candidates, cache_workers,
-                                     stop, tick, validation_result, monitor)
+                                     check, tick, validation_result, monitor, retention=retention,
+                                     on_hit=persist_compact if compact else None)
             finally:
                 timings["cache_validation_seconds"] = time.perf_counter() - stage
             del candidates
@@ -565,7 +640,7 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
         manifest.update(max_workers=limit, pending_cases_at_start=pending)
         monitor.phase("executing")
         details()
-        stop.check()
+        check()
 
         def work_items():
             for plan in iter_plan(directory, manifest):
@@ -580,14 +655,19 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
                 plan = dict(case=case, model=None, symmetry_180_verified=False, cached_result=None,
                             signature=row["input_signature"],
                             effective=_native_effective(case, installation, identity, weather_hashes))
-            return execute_residential_case(plan, catalog, assumptions, paths, installation, settings, directory)
+            if not compact:
+                return execute_residential_case(plan, catalog, assumptions, paths, installation, settings, directory)
+            result = execute_residential_case(plan, catalog, assumptions, paths, installation, settings, directory,
+                                              retention=retention)
+            persist_compact(row["ordinal"], result)
+            return result
 
         if pending:
-            coordinate_cases((), execute, limit, remember, tick, on_drain=remember, check_stop=stop.check,
+            coordinate_cases((), execute, limit, remember, tick, on_drain=remember, check_stop=check,
                              work_items=work_items(), timings=timings, after_event=after_event,
                              on_stopping=lambda: monitor.phase("draining"))
         v0_models.clear()
-        stop.check()
+        check()
     except BaseException as exc:
         phase = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
         manifest.update(status=phase, interruption=f"{type(exc).__name__}: {exc}")
@@ -595,7 +675,8 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
         try:
             checkpoint(force=True)
             monitor.phase(phase)
-            export()
+            if not isinstance(exc, QuotaPause):
+                export()
         except Exception:
             logger.exception("Could not finalize %s; individual records remain available", batch_id)
         raise
@@ -603,7 +684,7 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
     monitor.phase("finalizing")
     try:
         exported = export(expected_count=count)
-        stop.check()
+        check()
     except BaseException as exc:
         phase = "interrupted" if isinstance(exc, KeyboardInterrupt) else "failed"
         manifest.update(status=phase, interruption=f"{type(exc).__name__}: {exc}")
@@ -628,7 +709,7 @@ def run_residential_batch(cases, *, mode="parallel", workers=4, reuse=True, allo
                    case_set_signature=manifest["case_set_signature"],
                    benchmark_eligible=not data["failed_simulations"] and not data["cached_configurations"]
                    and len(runtimes) == count,
-                   csv_path=str(exported[0]), parquet_path=str(exported[1]),
+                   csv_path=str(exported[0]), parquet_path=str(exported[1]), retention=retention,
                    stage_timings_worker_seconds=stage_totals, cache_timings_worker_seconds=cache_timings,
                    git=manifest["git"], energyplus=manifest["energyplus"], **execution_settings)
     execution_duration = monitor.execution_finished - monitor.execution_started
@@ -645,8 +726,18 @@ def resume_residential_batch(directory, **kwargs):
     """New campaign attempt from immutable prior snapshots; valid finished cases are reused."""
     directory = Path(directory)
     manifest = read_manifest(directory)
+    retention = retention_policy(manifest)
+    if kwargs.get("retention", retention) != retention:
+        raise ConfigurationError("Resume uses the retention policy saved in the batch")
+    kwargs["retention"] = retention
+    for setting in ("quota_filesystem", "quota_stop_bytes"):
+        value = manifest.get("execution_settings", {}).get(setting)
+        if value is not None:
+            kwargs.setdefault(setting, value)
     if manifest.get("schema_version") == MANIFEST_VERSION:
         check_artifacts(directory, manifest)
+        if retention == "compact" and "case_plan_sha256" in manifest:
+            kwargs["expected_signatures"] = [row["input_signature"] for row in iter_plan(directory, manifest)]
         source = json.loads((directory / "submission.json").read_text())
         if source["kind"] == "native_selection":
             kwargs.update(selection=directory / "selected_cases.csv", weather_root=source["weather_root"])

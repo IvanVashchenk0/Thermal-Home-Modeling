@@ -37,10 +37,17 @@ def main(argv: list[str] | None = None) -> int:
         from thermal_home_modeling.full_model.cli import main as full_model_main
         return full_model_main(arguments[1:])
     parser = argparse.ArgumentParser(description="Thermal Home Modeling: single-run reliability before scale")
-    parser.add_argument("mode", nargs="?", choices=("single", "small", "smoke", "export", "mvp-real", "mvp-batch", "catalog-import", "weather-fetch", "residential", "residential-batch", "residential-verify", "residential-recover", "full-model"), default="single")
+    parser.add_argument("mode", nargs="?", choices=("single", "small", "smoke", "export", "mvp-real", "mvp-batch", "catalog-import", "weather-fetch", "residential", "residential-batch", "residential-verify", "residential-recover", "residential-complement", "residential-consolidate", "full-model"), default="single")
     parser.add_argument("--selection", type=Path)
     parser.add_argument("--weather-root", type=Path)
     parser.add_argument("--model-kind", choices=("v0","v37"), default="v0")
+    parser.add_argument("--retention", choices=("full", "compact"), help="Artifact retention for native research runs (default: full)")
+    parser.add_argument("--quota-filesystem", help="Filesystem name from the Linux quota -w -v report")
+    parser.add_argument("--quota-stop-bytes", type=int, help="Drain the batch when user quota usage reaches this many bytes")
+    parser.add_argument("--destination", type=Path, help="New output directory for complement or consolidation")
+    parser.add_argument("--shards", type=int, default=2, help="Number of independent complement selections")
+    parser.add_argument("--original-batch", type=Path, help="Completed frozen 10%% batch")
+    parser.add_argument("--shard-batch", type=Path, action="append", help="Completed batch for one complement shard")
     parser.add_argument("--config", type=Path, help="Residential experiment JSON")
     parser.add_argument("--count", type=int, help="Number of unique configurations to sample")
     parser.add_argument("--sampling", choices=("full_factorial", "random", "balanced"))
@@ -78,6 +85,18 @@ def main(argv: list[str] | None = None) -> int:
     configure_logging()
     context = ExitStack()
     try:
+        if args.mode == "residential-complement":
+            from thermal_home_modeling.experiments.residential_native_design import write_native_complement
+            if not args.selection or not args.destination:
+                raise ValueError("residential-complement requires --selection and --destination")
+            print(json.dumps(write_native_complement(args.selection, args.destination, args.shards), indent=2))
+            return 0
+        if args.mode == "residential-consolidate":
+            from thermal_home_modeling.storage.residential_consolidation import consolidate_native_batches
+            if not args.original_batch or len(args.shard_batch or ()) < 2 or not args.destination:
+                raise ValueError("residential-consolidate requires --original-batch, at least two --shard-batch and --destination")
+            print(json.dumps(consolidate_native_batches(args.original_batch, args.shard_batch, args.destination), indent=2))
+            return 0
         settings = Settings.from_env(args.root, checkpoint_interval=args.checkpoint_interval,
                                      progress_interval=args.progress_interval,
                                      cache_validation_workers=args.cache_validation_workers)
@@ -112,6 +131,14 @@ def main(argv: list[str] | None = None) -> int:
             from thermal_home_modeling.experiments.residential_progress import CampaignStop
             from thermal_home_modeling.utilities.files import write_json
             stop = context.enter_context(CampaignStop())
+            if args.background and (args.retention == "compact"
+                                    or args.quota_filesystem is not None or args.quota_stop_bytes is not None):
+                raise ValueError("Compact retention and quota protection require a foreground residential run")
+            if args.retention == "compact" and args.model_kind != "v37" and not args.resume_batch:
+                raise ValueError("Compact retention requires --model-kind v37")
+            retention_options = {key: value for key, value in
+                                 (("retention", args.retention), ("quota_filesystem", args.quota_filesystem),
+                                  ("quota_stop_bytes", args.quota_stop_bytes)) if value is not None}
             if args.model_kind == 'v37' and not args.resume_batch:
                 from thermal_home_modeling.experiments.residential_native_design import iter_native_cases, native_count
                 if args.dry_run:
@@ -122,13 +149,17 @@ def main(argv: list[str] | None = None) -> int:
                         report["selected_configurations"] = sum(
                             1 for _ in iter_native_cases(args.selection, args.weather_root, check=stop.check)
                         )
+                    if args.quota_filesystem is not None or args.quota_stop_bytes is not None:
+                        from thermal_home_modeling.storage.residential_quota import QuotaMonitor
+                        with QuotaMonitor(args.quota_filesystem, args.quota_stop_bytes) as quota:
+                            report["quota"] = quota.state
                     print(json.dumps(report))
                     return 0
                 if not args.selection or not args.weather_root:
                     raise ValueError('v37 requires --selection CSV and --weather-root')
                 outcome = run_residential_batch(None, workers=args.workers, reuse=not args.rerun, settings=settings,
                     mode=args.execution_mode or ("sequential" if args.workers == 1 else "parallel"),
-                    selection=args.selection, weather_root=args.weather_root, stop=stop)
+                    selection=args.selection, weather_root=args.weather_root, stop=stop, **retention_options)
                 if args.compare_batch:
                     comparison = compare_residential_timing(json.loads(args.compare_batch.read_text()), outcome.summary)
                     write_json(outcome.directory / "timing_comparison.json", comparison)
@@ -159,10 +190,20 @@ def main(argv: list[str] | None = None) -> int:
                 if args.dry_run:
                     raise ValueError("Use --dry-run with an experiment configuration; resume uses its saved case set")
                 if args.background:
+                    from thermal_home_modeling.storage.residential_campaign import read_manifest
+                    from thermal_home_modeling.storage.residential_compact import retention_policy
+                    saved = args.resume_batch / "batch_manifest.json"
+                    if saved.exists():
+                        manifest = read_manifest(args.resume_batch)
+                    else:
+                        manifest = {}
+                    if (retention_policy(manifest) == "compact"
+                            or manifest.get("execution_settings", {}).get("quota_filesystem")):
+                        raise ValueError("Resume this batch in the foreground to preserve its retention and quota policies")
                     job = submit_resume(args.resume_batch, **options)
                     logger.info("Persistent job: %s", job)
                     return 0
-                outcome = resume_residential_batch(args.resume_batch, stop=stop, **options)
+                outcome = resume_residential_batch(args.resume_batch, stop=stop, **options, **retention_options)
             else:
                 mappings, assumptions = load_v0_configuration()
                 catalog = load_catalog()
@@ -207,7 +248,7 @@ def main(argv: list[str] | None = None) -> int:
                     job = submit_campaign(cases, experiment=experiment, **options)
                     logger.info("Persistent job: %s (browser/terminal may close)", job)
                     return 0
-                outcome = run_residential_batch(cases, experiment=experiment, stop=stop, **options)
+                outcome = run_residential_batch(cases, experiment=experiment, stop=stop, **options, **retention_options)
             if args.compare_batch:
                 comparison = compare_residential_timing(json.loads(args.compare_batch.read_text()), outcome.summary)
                 write_json(outcome.directory / "timing_comparison.json", comparison)
@@ -260,8 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     except (ThermalModelingError, OSError, ValueError) as exc:
         logger.error("Workflow failed: %s", exc)
         return 1
-    except KeyboardInterrupt:
-        logger.warning("Interrupted; completed simulation checkpoints are preserved")
+    except KeyboardInterrupt as exc:
+        logger.warning("Interrupted (%s), completed simulation checkpoints are preserved", exc or "stop requested")
         return 130
     finally:
         context.close()
