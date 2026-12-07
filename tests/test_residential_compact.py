@@ -175,11 +175,19 @@ def test_quota_monitor_drains_active_worker_and_defers_exports(native, monkeypat
     assert report["indexed_records"] == 1 and not report["complete"]
 
 
-def test_linux_quota_parsing_and_invalid_readings(monkeypatch):
+@pytest.mark.parametrize("gpfs_installed", [False, True])
+def test_linux_quota_parsing_and_invalid_readings(monkeypatch, gpfs_installed):
     from subprocess import CompletedProcess
 
     output = "Filesystem blocks quota limit grace files quota limit\nuserfs 26* 20 30 none 4 0 0\n"
-    monkeypatch.setattr(quota.subprocess, "run", lambda *args, **kwargs: CompletedProcess(args, 1, output, ""))
+    monkeypatch.setattr(quota.os, "access", lambda *_: gpfs_installed)
+
+    def run(command, **_options):
+        if command[0] == quota.GPFS_QUOTA:
+            return CompletedProcess(command, 1, "", "Not a GPFS filesystem")
+        return CompletedProcess(command, 1, output, "")
+
+    monkeypatch.setattr(quota.subprocess, "run", run)
     assert quota.quota_used_bytes("userfs") == 26 * 1024
     with pytest.raises(ValueError, match="numeric quota row"):
         quota.quota_used_bytes("unmatched")
@@ -189,6 +197,31 @@ def test_linux_quota_parsing_and_invalid_readings(monkeypatch):
     monitor._sample()
     with pytest.raises(quota.QuotaPause, match="Quota readings unavailable"):
         monitor.check()
+
+
+@pytest.mark.parametrize("rows, expected", [
+    ("fs7700 root USR 107518976 209715200 262144000 1321600 none", 107518976 * 1024),
+    ("fs7700 root GRP 10 20 30 0 none\nfs7701 root USR 5 20 30 0 none", None),
+    ("fs7700 root USR unknown 209715200 262144000 1321600 none", None),
+    ("fs7700 root USR 107518976 209715200 262144000 1321600 none\n"
+     "fs7700 other USR 42 209715200 262144000 0 none", None),
+])
+def test_talon_gpfs_user_quota(monkeypatch, rows, expected):
+    from subprocess import CompletedProcess
+
+    header = "Filesystem Fileset type       KB       quota       limit   in_doubt grace"
+    command = (quota.GPFS_QUOTA, "-u", "talon-user", "fs7700")
+    monkeypatch.setenv("USER", "talon-user")
+    monkeypatch.setattr(quota.os, "access", lambda path, _: path == quota.GPFS_QUOTA)
+    run = Mock(return_value=CompletedProcess(command, 0, f"{header}\n{rows}\n", ""))
+    monkeypatch.setattr(quota.subprocess, "run", run)
+
+    if expected is None:
+        with pytest.raises(ValueError, match="numeric quota row"):
+            quota.quota_used_bytes("fs7700")
+    else:
+        assert quota.quota_used_bytes("fs7700") == expected
+    assert run.call_count == 1 and run.call_args.args == (command,)
 
 
 def test_native_complement_and_consolidation(native, monkeypatch, tmp_path):

@@ -1,11 +1,14 @@
 """Sample the user's filesystem quota without blocking the case coordinator."""
 
 from datetime import datetime, timezone
+from getpass import getuser
 import os
 import subprocess
 from threading import Event, Thread
 
 from thermal_home_modeling.errors import ConfigurationError
+
+GPFS_QUOTA = "/usr/lpp/mmfs/bin/mmlsquota"
 
 
 class QuotaPause(KeyboardInterrupt):
@@ -13,16 +16,29 @@ class QuotaPause(KeyboardInterrupt):
 
 
 def quota_used_bytes(filesystem):
-    command = subprocess.run(("quota", "-w", "-v"), capture_output=True, text=True, timeout=5,
-                             env=dict(os.environ, LC_ALL="C"))
-    # quota may return a nonzero status while printing valid over-quota rows.
+    options = dict(capture_output=True, text=True, timeout=5, env=dict(os.environ, LC_ALL="C"))
+    if os.access(GPFS_QUOTA, os.X_OK):
+        user = os.environ.get("USER") or getuser()
+        gpfs = subprocess.run((GPFS_QUOTA, "-u", user, filesystem), **options)
+        if gpfs.returncode == 0:
+            return _used_bytes(gpfs.stdout, filesystem, gpfs=True)
+
+    # Linux quota may return a nonzero status while printing valid over-quota rows.
+    linux = subprocess.run(("quota", "-w", "-v"), **options)
+    return _used_bytes(linux.stdout, filesystem)
+
+
+def _used_bytes(output, filesystem, *, gpfs=False):
     blocks = []
-    for line in command.stdout.splitlines():
+    for line in output.splitlines():
         fields = line.split()
-        if fields and fields[0] == filesystem and len(fields) >= 4:
-            used = fields[1].removesuffix("*")
-            if used.isascii() and used.isdecimal():
-                blocks.append(int(used))
+        if len(fields) < 4 or fields[0] != filesystem:
+            continue
+        if gpfs and fields[2] != "USR":
+            continue
+        used = fields[3] if gpfs else fields[1].removesuffix("*")
+        if used.isascii() and used.isdecimal():
+            blocks.append(int(used))
     if len(blocks) != 1:
         raise ValueError(f"Expected one numeric quota row for {filesystem!r}")
     return blocks[0] * 1024

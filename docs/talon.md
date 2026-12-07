@@ -144,7 +144,7 @@ watch -n 30 -x -- "$THM_PYTHON" -m json.tool "$BATCH_DIR/progress.json"
 squeue -j "$JOB_ID"
 sstat -j "${JOB_ID}.batch" --format=JobID,AveCPU,AveRSS,MaxRSS,MaxDiskRead,MaxDiskWrite
 sacct -j "$JOB_ID" --format=JobID,State,ExitCode,ElapsedRaw,AllocCPUS,MaxRSS,TotalCPU,CPUTimeRAW
-quota -s
+/usr/lpp/mmfs/bin/mmlsquota -u "$USER" fs7700
 df -h "$THM_ATTEMPT_ROOT"
 du -sh "$THM_INPUT_ROOT" "$THM_OUTPUT_ROOT"
 ```
@@ -226,26 +226,29 @@ On Talon, set `ENERGYPLUS_EXE` and `THM_WEATHER_ROOT` to the same EnergyPlus
 26.2.0 executable and approved weather directory used for the completed batch.
 Set `THM_ORIGINAL_BATCH` to that batch's actual directory from the previous job
 log. Keep its original input and output paths accessible for raw verification.
-Use `quota -w -v` and `df -P` to identify the quota row covering your run directory
-and set `THM_QUOTA_FILESYSTEM` to the identifier in that row. Both shards must use
-the same user quota. The intended budget is **67.9 GB** after reserving **30 GB**
+Talon reports GPFS quota usage with `/usr/lpp/mmfs/bin/mmlsquota`. Use `df -P` to
+confirm `fs7700` covers the run directory and use the GPFS `USR` row to check
+usage. Both shards must use the same user quota. The intended budget is
+**67.9 GB** after reserving **30 GB**
 out of the reported **97.9 GB** free, or **181,917 bytes per additional case**
 including filesystem overhead. All budget figures here use decimal bytes.
 
 ```bash
 cd "$THM_TALON_CHECKOUT"
+export PYTHONPATH="$PWD"
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 export THM_PYTHON="$PWD/.venv/bin/python"
 export THM_ORIGINAL_SELECTION="$HOME/thm-data/selections/v37-10percent-20261204-093725/selected_cases.csv"
 export THM_RUN_ROOT="$HOME/thm-data/v37-remaining-$(date -u +%Y%m%dT%H%M%SZ)"
 export THM_CHECKPOINT_INTERVAL=300 THM_PROGRESS_INTERVAL=60
+export THM_QUOTA_FILESYSTEM=fs7700
 export ENERGYPLUS_EXE THM_WEATHER_ROOT THM_ORIGINAL_BATCH THM_QUOTA_FILESYSTEM
 export THM_TALON_PARTITION="${THM_TALON_PARTITION:-talon}"
 mkdir -p "$THM_RUN_ROOT/logs"
 "$ENERGYPLUS_EXE" --version
 test -r "$THM_ORIGINAL_BATCH/batch_manifest.json"
-quota -w -v
+/usr/lpp/mmfs/bin/mmlsquota -u "$USER" "$THM_QUOTA_FILESYSTEM"
 df -P "$THM_RUN_ROOT"
 df -i "$THM_RUN_ROOT"
 printf '%s  %s\n' \
@@ -405,7 +408,7 @@ Set `SHARD` to the shard name and `JOB_ID` to its numeric job ID. Set
 tail -F "$THM_RUN_ROOT/logs/v37-$SHARD-$JOB_ID.err"
 watch -n 30 -x -- "$THM_PYTHON" -m json.tool "$BATCH_DIR/progress.json"
 sacct -j "$JOB_ID" --format=JobID,State,ExitCode,ElapsedRaw,AllocCPUS,MaxRSS,TotalCPU,CPUTimeRAW
-quota -w -v
+/usr/lpp/mmfs/bin/mmlsquota -u "$USER" "$THM_QUOTA_FILESYSTEM"
 ```
 
 Each compact job samples the aggregate quota every 30 seconds. The progress
